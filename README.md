@@ -1,6 +1,6 @@
 # Muninn
 
-**English** | [简体中文](README_CN.md)
+**English** | [简体中文](readme_cn.md)
 
 **Point at any word on your Mac, press `⌘D`, and turn it into an Anki flashcard with context and a highlighted screenshot.**
 
