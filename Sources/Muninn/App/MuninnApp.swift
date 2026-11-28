@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: NSWindow?
     private var outsideClickMonitor: Any?
     private var lastAnchorPoint: NSPoint = NSEvent.mouseLocation
+    private var lastPanelExpanded: Bool?
 
     private let hotkeyManager = GlobalHotkeyManager()
     private let popupViewModel = LookupPopupViewModel()
@@ -47,6 +48,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popupViewModel.onLayoutChange = { [weak self] expanded in
             DispatchQueue.main.async {
                 guard let self, let panel = self.lookupPanel, panel.isVisible else { return }
+                guard self.lastPanelExpanded != expanded else { return }
+                self.lastPanelExpanded = expanded
                 self.positionPanel(panel, near: self.lastAnchorPoint, expanded: expanded)
             }
         }
@@ -270,6 +273,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panel.backgroundColor = .clear
             panel.isOpaque = false
             panel.hasShadow = true
+            panel.hidesOnDeactivate = false
+            panel.animationBehavior = .utilityWindow
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
             let host = NSHostingView(
@@ -296,9 +301,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         guard let panel = lookupPanel else { return }
+        self.lastPanelExpanded = expanded
         positionPanel(panel, near: point, expanded: expanded)
-        panel.makeKeyAndOrderFront(nil)
+        panel.contentView?.layoutSubtreeIfNeeded()
         NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
 
         installOutsideClickMonitor()
     }
@@ -321,7 +328,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             y = min(point.y + 18, visibleFrame.maxY - panelSize.height - 10)
         }
 
-        panel.setFrame(NSRect(origin: NSPoint(x: x, y: y), size: panelSize), display: true, animate: false)
+        let targetFrame = NSRect(origin: NSPoint(x: x, y: y), size: panelSize)
+        if panel.frame != targetFrame {
+            panel.setFrame(targetFrame, display: false, animate: false)
+        }
     }
 
     private func hideLookupPanel() {

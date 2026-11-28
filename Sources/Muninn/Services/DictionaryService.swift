@@ -61,6 +61,11 @@ final class DictionaryService {
             )
         }
 
+        // When online EN->EN dictionary is enabled, avoid flashing macOS offline text that gets replaced ~150ms later
+        if SettingsStore.shared.useOnlineDictionaryAPI {
+            return nil
+        }
+
         let lemma = lemmatize(cleaned)
         var systemDef: String? = nil
         for candidate in lookupCandidates(for: cleaned, lemma: lemma) {
@@ -131,16 +136,26 @@ final class DictionaryService {
         let shouldFetchOnline = settings.useOnlineDictionaryAPI
         let shouldFetchAI = settings.useAIProvider && !settings.aiEndpointURL.isEmpty
 
-        // Stage 1 (~2ms): Emit instant offline macOS Dictionary result immediately
-        if let offline = instantOfflineLookup(
-            word: cleaned,
-            contextSentence: contextSentence,
-            sourceApp: sourceApp,
-            screenshotPNGData: screenshotPNGData
-        ) {
-            currentMeanings = offline.meanings
-            currentSource = offline.sourceName
-            await onUpdate(offline, shouldFetchOnline || shouldFetchAI)
+        // Stage 1: Only emit offline macOS Dictionary immediately when online EN->EN is disabled
+        if !shouldFetchOnline {
+            if let offline = lookupOfflineMeanings(word: cleaned, lemma: lemma) {
+                currentMeanings = offline
+                currentSource = "macOS Dictionary (Offline)"
+                let offlineResult = LookupResult(
+                    queryWord: cleaned,
+                    lemma: lemma,
+                    phonetic: "",
+                    meanings: offline,
+                    translation: "",
+                    aiExplanation: "",
+                    aiError: "",
+                    sourceName: currentSource,
+                    contextSentence: contextSentence,
+                    sourceApp: sourceApp,
+                    screenshotPNGData: screenshotPNGData
+                )
+                await onUpdate(offlineResult, shouldFetchAI)
+            }
         }
 
         // Stage 2: Launch online EN->EN dictionary and AI context lookup IN PARALLEL
@@ -167,12 +182,17 @@ final class DictionaryService {
             )
             : nil
 
-        // Update UI immediately as soon as fast EN->EN dictionary returns (~150-300ms)
+        // Update UI once with the final EN->EN dictionary (online first, offline macOS Dictionary fallback if online misses)
         if let online = await onlineTask {
             currentPhonetic = online.phonetic
             currentMeanings = online.meanings
             currentSource = online.source
+        } else if currentMeanings.isEmpty, let offline = lookupOfflineMeanings(word: cleaned, lemma: lemma) {
+            currentMeanings = offline
+            currentSource = "macOS Dictionary (Offline)"
+        }
 
+        if !currentMeanings.isEmpty && shouldFetchOnline {
             let partial = LookupResult(
                 queryWord: cleaned,
                 lemma: lemma,
@@ -273,6 +293,18 @@ final class DictionaryService {
         let w = word.lowercased()
         let c = context.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(80)
         return "\(w)|\(c)"
+    }
+
+    private func lookupOfflineMeanings(word: String, lemma: String) -> [WordMeaning]? {
+        for candidate in lookupCandidates(for: word, lemma: lemma) {
+            if let found = lookupSystemDictionary(word: candidate) {
+                let formatted = formatSystemDictionaryText(found)
+                if !formatted.isEmpty {
+                    return [WordMeaning(partOfSpeech: "", definitions: formatted, examples: [], synonyms: [])]
+                }
+            }
+        }
+        return nil
     }
 
     func hasOfflineDefinition(_ word: String) -> Bool {
