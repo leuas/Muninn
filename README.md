@@ -1,79 +1,47 @@
 # Muninn
 
-A native macOS menu-bar dictionary and Anki exporter. Look up a word from any app, see a translation and explanation in context, save it, and export it to Anki.
+**Point at any word on your Mac, press `⌘D`, and turn it into an Anki flashcard with context and a highlighted screenshot.**
 
-Inspired by [Lookupper for Windows](https://lookupper.com/).
+[](https://github.com/leuas/Muninn)
+[](https://github.com/leuas/Muninn)
+[License: MIT](https://www.google.com/search?q=LICENSE)
 
-## How it works
+Muninn is a lightweight, native macOS menu-bar dictionary, on-device OCR reader, and Anki exporter — inspired by [Lookupper for Windows](https://lookupper.com/) and named after Odin's raven of memory.
 
-Press **⌘D** (configurable) while reading. Muninn grabs the word under your cursor or selection, pops a floating card next to the pointer, and fills in pronunciation, definitions, and — if you turn it on — a translation and a short contextual explanation from an AI of your choice.
+&lt;!-- Tip: Drag your popup &amp; Anki card screenshots into a GitHub issue or docs/ folder and replace the placeholders below --&gt;
+&lt;!--
+&lt;p align=&quot;center&quot;&gt;
+  &lt;img src=&quot;docs/demo-popup.png&quot; width=&quot;46%&quot; alt=&quot;Muninn floating lookup popup&quot; /&gt;
+  &lt;img src=&quot;docs/demo-anki.png&quot; width=&quot;46%&quot; alt=&quot;Exported Muninn Anki card&quot; /&gt;
+&lt;/p&gt;
+--&gt;
 
-If the text isn’t copyable (a game, an image, a scanned PDF), it falls back to on-device **Vision OCR**. From the menu bar you can also scan the whole screen and click the word you want.
+## Why Muninn?
 
-**⌘S** on the card saves the word to your collection, with optional screenshot and source app. Export the collection as an Anki `.apkg`, a `.tsv` import file, a CSV, or push notes through AnkiConnect.
+- **Works everywhere on screen**: Reads selected text via macOS Accessibility (with a non-destructive clipboard fallback for browsers/Electron) and seamlessly falls back to on-device **Apple Vision OCR** for games, images, videos, and scanned PDFs.
+- **Full-screen clickable OCR**: Press `⌘D` on empty space (or click **Scan Screen**) to freeze the screen and click any detected word.
+- **Built for real reading**: Automatically stitches **hyphenated line breaks** (e.g. `bar-` + `coded` → `barcoded`, `fault-` + `tolerant` → `fault-tolerant`), filters out sidebars to capture clean single-column context, and tightly crops card screenshots around the sentence with the target word highlighted.
+- **Instant, progressive lookups**: Shows offline **macOS Dictionary** definitions immediately (~2 ms), then streams richer EN→EN entries ([Free Dictionary API](https://dictionaryapi.dev/) + [Wiktionary](https://www.wiktionary.org/)) and optional **BYOK AI** contextual translations in parallel.
+- **First-class Anki workflow**: Save words with `⌘S`, review/edit every field in the collection window, and export directly to `.apkg` (with styled light/dark templates, sentence word highlighting, and embedded screenshots), `.tsv`, `.csv`, or **AnkiConnect**.
+- **Native & private**: Pure Swift/AppKit/SwiftUI (~4 MB app bundle), zero third-party packages, no telemetry, and all saved words & screenshots stay locally in `~/Library/Application Support/Muninn/`.
 
-## Capture
+---
 
-- Selected text and surrounding sentence via Accessibility, with a clipboard fallback for browsers and Electron apps
-- Cursor OCR when nothing is selected
-- Full-screen clickable OCR overlay
-- Optional screenshot of the area around the cursor (for Anki cards)
+## Quick Start
 
-Capture mode is set in **Settings**: Auto (selection → OCR), selection only, or OCR only.
+### Option 1: Download Pre-built App (Recommended)
 
-## Dictionary
+1. Download the latest `Muninn-*.zip` from **[Releases](https://www.google.com/search?q=https://github.com/leuas/Muninn/releases)**.
+2. Unzip and drag **Muninn.app** into `/Applications/`.
+3. Because the app is ad-hoc signed (not notarized with a paid Apple Developer account), clear the quarantine attribute once before opening:
+   ```bash
+   xattr -cr /Applications/Muninn.app
+   open /Applications/Muninn.app
+   ```
 
-Lookups are progressive so the card appears immediately:
+### Option 2: Build from Source
 
-1. Offline **macOS Dictionary Services** and lemmatization (`NaturalLanguage`)
-2. Optional online EN→EN from the [Free Dictionary API](https://dictionaryapi.dev/) and Wiktionary
-3. Optional **AI translation** from any OpenAI-compatible endpoint (OpenAI, Gemini, DeepSeek, or local Ollama): a short translation into a language you choose, plus a one-sentence contextual explanation. The prompt is fully customizable in Settings.
-
-Tap the speaker on the card to hear the word (`AVSpeechSynthesizer`).
-
-## AI translation
-
-Enable the AI in **Settings → AI Translation & Context API**. Set the word language and the language to translate into, then pick an endpoint and model:
-
-- **OpenAI**, **Gemini**, **DeepSeek**, or **Local Ollama** (quick-fill buttons)
-- Any other OpenAI-compatible chat completions endpoint
-
-The prompt is editable. Placeholders are filled in at lookup time:
-
-| Placeholder | Replaced with |
-| --- | --- |
-| `{{word}}` | the captured token |
-| `{{context}}` | the surrounding sentence |
-| `{{contextClause}}` | the context sentence or a default notice |
-| `{{targetLanguage}}` | word language (e.g. English) |
-| `{{nativeLanguage}}` | language to translate into (e.g. Chinese, Japanese) |
-
-Use **Reset** to restore the default prompt. The card shows the translation first, then the contextual explanation.
-
-The AI returns JSON with `partOfSpeech`, `phonetic`, `translation`, and `explanation`. Truncated or malformed JSON is repaired or parsed field-by-field so the card never shows raw JSON.
-
-## Collection and Anki
-
-Saved words live locally in `~/Library/Application Support/Muninn/`. The collection window supports search, All / Unexported / Exported filters, date groups, screenshot previews, and editing of every card field.
-
-Export formats:
-
-| Format | Use |
-| --- | --- |
-| **Anki Deck Package (`.apkg`)** | Double-click to import. Includes card templates and screenshots. Front is the word, context, and screenshot; back leads with the translation. |
-| **Anki Text Import (`.tsv`)** | Anki 2.1.54+ headers (`#separator:tab`, `#html:true`, `#deck`) |
-| **CSV** | Spreadsheets, Notion, Quizlet |
-| **AnkiConnect** | Push notes to a running Anki desktop at `http://127.0.0.1:8765` |
-
-Already-imported Anki notes keep their old template until you re-export or update the Back template in Anki.
-
-## Requirements
-
-- macOS 13 Ventura or later
-- Xcode Command Line Tools (`xcode-select --install`)
-- No CocoaPods or third-party Swift packages
-
-## Build
+Requires **macOS 13 (Ventura) or later** and **Xcode Command Line Tools** (`xcode-select --install`). No Xcode.app, CocoaPods, or SwiftPM downloads needed.
 
 ```bash
 git clone https://github.com/leuas/Muninn.git
@@ -83,18 +51,69 @@ chmod +x build_app.sh
 open build/Muninn.app
 ```
 
-Install to Applications:
+To install into Applications:
 
 ```bash
 cp -R build/Muninn.app /Applications/
 ```
 
-The app is a menu-bar extra (no Dock icon).
+---
 
 ## Permissions
 
-Grant these in **System Settings → Privacy & Security**, or from **Muninn → Settings**:
+Grant these in **System Settings → Privacy & Security** (or directly via **Muninn → Settings**):
 
-1. **Accessibility** — read selected text and context from other apps (needed for ⌘D)
-2. **Screen Recording** — cursor OCR, full-screen OCR, and card screenshots
+1. **Accessibility** — Reads selected text and surrounding context sentences when you press `⌘D`.
+2. **Screen Recording** — Enables cursor OCR, full-screen clickable OCR, and highlighted card screenshots.
 
+---
+
+## Usage
+
+| Shortcut / Action | What it does |
+| --- | --- |
+| **`⌘D`** *(customizable)* | Look up the selected word or the word under your cursor. If no word is under the cursor, opens the full-screen clickable OCR overlay. |
+| **`⌘S`** *(in popup)* | Save the current word, context sentence, AI translation, and highlighted screenshot to your collection. |
+| **`Esc`** | Dismiss the popup or OCR overlay. |
+| **Menu Bar Icon** | Quick manual lookup, trigger **Scan Full Screen**, open **Word Collection & Export**, or open **Settings**. |
+
+Capture mode can be switched in **Settings**: **Auto (Selection → Cursor OCR)**, **Selected Text Only**, or **Cursor OCR Only**.
+
+---
+
+## AI Context Translation (Optional)
+
+Muninn works completely offline out of the box, or you can plug in your own API key in **Settings → AI Translation & Context API** for context-aware explanations and translations into any language:
+
+- **One-click presets**: **OpenAI** (`gpt-4o-mini`), **Gemini** (`gemini-2.5-flash`), **DeepSeek** (`deepseek-chat`), and **Local Ollama** (`llama3.2`), or any OpenAI-compatible chat completions endpoint.
+- **Built-in connection tester**: Click **Test API Connection** to verify your key and model immediately.
+- **Customizable prompt**: Edit the prompt template freely using placeholders:
+
+| Placeholder | Replaced with |
+| --- | --- |
+| `{{word}}` | The looked-up word |
+| `{{context}}` | The captured surrounding sentence |
+| `{{contextClause}}` | The context sentence (or a fallback note if none) |
+| `{{targetLanguage}}` | Source word language (e.g. `English`) |
+| `{{nativeLanguage}}` | Translation language (e.g. `Chinese`, `Japanese`) |
+
+Use **Reset** anytime to restore the default prompt.
+
+---
+
+## Anki Export
+
+Open **Word Collection** from the menu bar to search, filter (**All / Unexported / Exported**), preview highlighted screenshots, edit any card field, and export:
+
+| Format | Best for |
+| --- | --- |
+| **Anki Deck Package (`.apkg`)** | Double-click to import straight into Anki. Includes the `Muninn v2` card template (light & dark mode), highlighted target word in the sentence, and embedded screenshots. |
+| **Anki Text Import (`.tsv`)** | Plain-text `File → Import` with Anki 2.1.54+ headers (`#separator:tab`, `#html:true`, `#deck`). |
+| **CSV (`.csv`)** | Spreadsheets, Notion, or Quizlet. |
+| **AnkiConnect** | One-click sync directly into a running Anki Desktop (`http://127.0.0.1:8765`). |
+
+---
+
+## License
+
+MIT — see [LICENSE](https://www.google.com/search?q=LICENSE).
