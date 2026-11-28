@@ -12,21 +12,21 @@ Muninn is a lightweight, native macOS menu-bar dictionary, on-device OCR reader,
 
 Press `⌘D` on any word, anywhere on screen — definitions appear cleanly, and a single `⌘S` saves the card with its highlighted screenshot:
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;img src=&quot;docs/demo-lookup.gif&quot; alt=&quot;Lookup popup for the word grind, showing definitions and a Saved to Collection confirmation&quot; /&gt;
-&lt;/p&gt;
+<p align="center">
+  <img src="docs/demo-lookup.gif" alt="Lookup popup for the word grind, showing definitions and a Saved to Collection confirmation" />
+</p>
 
 Review and edit every saved word, its context sentence, and its highlighted screenshot in one place — then export to Anki:
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;img src=&quot;docs/demo-collection.gif&quot; alt=&quot;Word Collection window with the Anki card preview for shakeout&quot; /&gt;
-&lt;/p&gt;
+<p align="center">
+  <img src="docs/demo-collection.gif" alt="Word Collection window with the Anki card preview for shakeout" />
+</p>
 
 Quick lookup, full-screen clickable OCR, the collection, and settings are one click away in the menu bar:
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;img src=&quot;docs/demo-menu.gif&quot; width=&quot;46%&quot; alt=&quot;Muninn menu bar panel&quot; /&gt;
-&lt;/p&gt;
+<p align="center">
+  <img src="docs/demo-menu.gif" width="46%" alt="Muninn menu bar panel" />
+</p>
 
 ## Why Muninn?
 

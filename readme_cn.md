@@ -12,21 +12,21 @@ Muninn 是一款轻量级原生 macOS 状态栏查词、本地 OCR 划词与 Ank
 
 在屏幕任意位置指向单词并按下 `⌘D`，即刻弹出词典与语境释义，按 `⌘S` 一键收藏带高亮截图的生词卡：
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;img src=&quot;docs/demo-lookup.gif&quot; alt=&quot;Muninn 查词浮窗演示&quot; /&gt;
-&lt;/p&gt;
+<p align="center">
+  <img src="docs/demo-lookup.gif" alt="Muninn 查词浮窗演示" />
+</p>
 
 在生词本中集中回顾、编辑上下文例句与高亮截图，并直接导出为 Anki 牌组：
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;img src=&quot;docs/demo-collection.gif&quot; alt=&quot;Muninn 生词本与 Anki 卡片演示&quot; /&gt;
-&lt;/p&gt;
+<p align="center">
+  <img src="docs/demo-collection.gif" alt="Muninn 生词本与 Anki 卡片演示" />
+</p>
 
 顶部状态栏一键快速查词、全屏可点 OCR、打开生词本或调整设置：
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;img src=&quot;docs/demo-menu.gif&quot; width=&quot;46%&quot; alt=&quot;Muninn 状态栏菜单演示&quot; /&gt;
-&lt;/p&gt;
+<p align="center">
+  <img src="docs/demo-menu.gif" width="46%" alt="Muninn 状态栏菜单演示" />
+</p>
 
 ## 核心特性
 
