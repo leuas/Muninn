@@ -122,7 +122,7 @@ Open **Word Collection** from the menu bar to search, filter (**All / Unexported
 
 Yes.
 
-### Why does this project exsit?
+### Why does this project exist?
 
 Because Lookupper's mac version is kinda ..... out-of-date.
 
