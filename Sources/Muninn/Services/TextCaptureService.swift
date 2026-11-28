@@ -1,0 +1,859 @@
+import AppKit
+import ApplicationServices
+import Foundation
+import Vision
+
+struct RecognizedWordBox: Identifiable, Equatable {
+    let id = UUID()
+    let word: String
+    let sentence: String
+    /// Bounding box in AppKit screen coordinates (bottom-left origin)
+    let screenRect: CGRect
+    /// Second bounding box when a hyphenated word wraps across two lines (e.g. "bar-" + "coded")
+    let secondaryRect: CGRect?
+
+    init(word: String, sentence: String, screenRect: CGRect, secondaryRect: CGRect? = nil) {
+        self.word = word
+        self.sentence = sentence
+        self.screenRect = screenRect
+        self.secondaryRect = secondaryRect
+    }
+}
+
+struct CapturedContext {
+    let word: String
+    let contextSentence: String
+    let sourceApp: String
+    let screenshotPNGData: Data?
+    let cursorLocation: NSPoint
+    let usedOCR: Bool
+    /// Populated when no word is directly under the cursor so the user can click any word on screen
+    let screenOCRWords: [RecognizedWordBox]
+    let fullScreenImage: CGImage?
+    let screenFrame: CGRect
+}
+
+final class TextCaptureService {
+    static let shared = TextCaptureService()
+
+    private init() {}
+
+    static func hasAccessibilityPermission(prompt: Bool = false) -> Bool {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
+        return AXIsProcessTrustedWithOptions(options)
+    }
+
+    static func hasScreenRecordingPermission() -> Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    static func requestScreenRecordingPermission() {
+        _ = CGRequestScreenCaptureAccess()
+    }
+
+    func capture(mode: CaptureMode, includeScreenshot: Bool) async -> CapturedContext {
+        let cursor = NSEvent.mouseLocation
+        let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+        let activeScreen = NSScreen.screens.first(where: { NSMouseInRect(cursor, $0.frame, false) }) ?? NSScreen.main
+        let screenFrame = activeScreen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+
+        // 1. FAST PATH: Selected text via Accessibility (~2ms) or fast clipboard poll (~15-30ms)
+        if mode == .selectionOnly || mode == .auto {
+            if let axResult = captureViaAccessibility() {
+                let word = normalizeSelectedWord(axResult.selected)
+                if !word.isEmpty {
+                    let cropPNG = includeScreenshot ? captureContextScreenshot(around: cursor, screenFrame: screenFrame, highlightWord: word) : nil
+                    return CapturedContext(
+                        word: word,
+                        contextSentence: axResult.context,
+                        sourceApp: frontApp,
+                        screenshotPNGData: cropPNG,
+                        cursorLocation: cursor,
+                        usedOCR: false,
+                        screenOCRWords: [],
+                        fullScreenImage: nil,
+                        screenFrame: screenFrame
+                    )
+                }
+            }
+
+            if let clipText = await captureViaSimulatedCopy() {
+                let word = normalizeSelectedWord(clipText)
+                if !word.isEmpty {
+                    let context = clipText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cropPNG = includeScreenshot ? captureContextScreenshot(around: cursor, screenFrame: screenFrame, highlightWord: word) : nil
+                    return CapturedContext(
+                        word: word,
+                        contextSentence: context.count > word.count ? context : "",
+                        sourceApp: frontApp,
+                        screenshotPNGData: cropPNG,
+                        cursorLocation: cursor,
+                        usedOCR: false,
+                        screenOCRWords: [],
+                        fullScreenImage: nil,
+                        screenFrame: screenFrame
+                    )
+                }
+            }
+        }
+
+        // 2. FAST CURSOR OCR: Capture full screen width x 480pt band around cursor so wide paragraphs & line-wrapped words (e.g. "bar-" + "coded") are never clipped at the left edge
+        if mode == .ocrOnly || mode == .auto {
+            let stripH: CGFloat = min(480, screenFrame.height)
+            let stripFrame = CGRect(
+                x: screenFrame.minX,
+                y: max(screenFrame.minY, min(screenFrame.maxY - stripH, cursor.y - stripH / 2.0)),
+                width: screenFrame.width,
+                height: stripH
+            )
+
+            if let stripImg = captureRegionImage(cocoaRect: stripFrame) {
+                let stripWords = await recognizeWords(in: stripImg, regionFrame: stripFrame, fastMode: false)
+                if let hit = findWordUnderCursor(cursor: cursor, in: stripWords, maxDistance: 18.0) {
+                    let fullContext = buildSurroundingContext(around: hit, in: stripWords)
+                    let smartRect = computeSmartCropRect(around: hit, in: stripWords, boundsFrame: stripFrame)
+                    let pngData = includeScreenshot
+                        ? cropRectPNG(
+                            from: stripImg,
+                            screenFrame: stripFrame,
+                            cropCocoaRect: smartRect,
+                            highlightRect: hit.screenRect,
+                            secondaryHighlightRect: hit.secondaryRect
+                        )
+                        : nil
+                    return CapturedContext(
+                        word: hit.word,
+                        contextSentence: fullContext,
+                        sourceApp: frontApp,
+                        screenshotPNGData: pngData,
+                        cursorLocation: cursor,
+                        usedOCR: true,
+                        screenOCRWords: stripWords,
+                        fullScreenImage: nil,
+                        screenFrame: screenFrame
+                    )
+                }
+            }
+
+            // 3. FALLBACK: No word under cursor -> scan full screen (fast JPEG + downscaled 1x OCR ~300ms)
+            if let fullImg = captureScreenImage(for: activeScreen) {
+                let ocrImg = downscaleForFastOCR(fullImg, maxDimension: 1800) ?? fullImg
+                let allWords = await recognizeWords(in: ocrImg, regionFrame: screenFrame, fastMode: true)
+                return CapturedContext(
+                    word: "",
+                    contextSentence: "",
+                    sourceApp: frontApp,
+                    screenshotPNGData: nil,
+                    cursorLocation: cursor,
+                    usedOCR: true,
+                    screenOCRWords: allWords,
+                    fullScreenImage: fullImg,
+                    screenFrame: screenFrame
+                )
+            }
+        }
+
+        return CapturedContext(
+            word: "",
+            contextSentence: "",
+            sourceApp: frontApp,
+            screenshotPNGData: nil,
+            cursorLocation: cursor,
+            usedOCR: false,
+            screenOCRWords: [],
+            fullScreenImage: nil,
+            screenFrame: screenFrame
+        )
+    }
+
+    func scanFullScreenNow() async -> CapturedContext {
+        let cursor = NSEvent.mouseLocation
+        let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+        let activeScreen = NSScreen.screens.first(where: { NSMouseInRect(cursor, $0.frame, false) }) ?? NSScreen.main
+        let screenFrame = activeScreen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+
+        guard let fullImg = captureScreenImage(for: activeScreen) else {
+            return CapturedContext(
+                word: "",
+                contextSentence: "",
+                sourceApp: frontApp,
+                screenshotPNGData: nil,
+                cursorLocation: cursor,
+                usedOCR: false,
+                screenOCRWords: [],
+                fullScreenImage: nil,
+                screenFrame: screenFrame
+            )
+        }
+
+        let ocrImg = downscaleForFastOCR(fullImg, maxDimension: 1800) ?? fullImg
+        let allWords = await recognizeWords(in: ocrImg, regionFrame: screenFrame, fastMode: true)
+        return CapturedContext(
+            word: "",
+            contextSentence: "",
+            sourceApp: frontApp,
+            screenshotPNGData: nil,
+            cursorLocation: cursor,
+            usedOCR: true,
+            screenOCRWords: allWords,
+            fullScreenImage: fullImg,
+            screenFrame: screenFrame
+        )
+    }
+
+    /// Crops a generous 960x480 context screenshot from fullImage and draws a crisp highlight box around highlightRect.
+    func cropPNG(
+        from fullImage: CGImage,
+        screenFrame: CGRect,
+        around cocoaPoint: NSPoint,
+        highlightRect: CGRect? = nil,
+        secondaryHighlightRect: CGRect? = nil,
+        width: CGFloat = 960,
+        height: CGFloat = 480
+    ) -> Data? {
+        let cropWPoints = min(width, screenFrame.width)
+        let cropHPoints = min(height, screenFrame.height)
+        let cropCocoaRect = CGRect(
+            x: max(screenFrame.minX, min(screenFrame.maxX - cropWPoints, cocoaPoint.x - cropWPoints / 2.0)),
+            y: max(screenFrame.minY, min(screenFrame.maxY - cropHPoints, cocoaPoint.y - cropHPoints / 2.0)),
+            width: cropWPoints,
+            height: cropHPoints
+        )
+
+        return cropRectPNG(
+            from: fullImage,
+            screenFrame: screenFrame,
+            cropCocoaRect: cropCocoaRect,
+            highlightRect: highlightRect,
+            secondaryHighlightRect: secondaryHighlightRect
+        )
+    }
+
+    func cropRectPNG(
+        from fullImage: CGImage,
+        screenFrame: CGRect,
+        cropCocoaRect: CGRect,
+        highlightRect: CGRect? = nil,
+        secondaryHighlightRect: CGRect? = nil
+    ) -> Data? {
+        let scaleX = CGFloat(fullImage.width) / max(screenFrame.width, 1)
+        let scaleY = CGFloat(fullImage.height) / max(screenFrame.height, 1)
+
+        // CGImage.cropping uses top-left origin in pixels
+        let pxX = (cropCocoaRect.minX - screenFrame.minX) * scaleX
+        let pxY = (screenFrame.maxY - cropCocoaRect.maxY) * scaleY
+        let pxW = cropCocoaRect.width * scaleX
+        let pxH = cropCocoaRect.height * scaleY
+
+        let pixelCropRect = CGRect(
+            x: max(0, pxX),
+            y: max(0, pxY),
+            width: min(pxW, CGFloat(fullImage.width) - max(0, pxX)),
+            height: min(pxH, CGFloat(fullImage.height) - max(0, pxY))
+        )
+
+        guard let cropped = fullImage.cropping(to: pixelCropRect) else { return nil }
+        return encodeHighlightedPNG(image: cropped, imageFrame: cropCocoaRect, highlightRect: highlightRect, secondaryHighlightRect: secondaryHighlightRect)
+    }
+
+    /// Returns the horizontal column bounds (minX...maxX) of the paragraph containing `target`, filtering out sidebars.
+    private func targetColumnBounds(for target: RecognizedWordBox, in allWords: [RecognizedWordBox]) -> (minX: CGFloat, maxX: CGFloat) {
+        let lineHeight = max(target.screenRect.height, 16)
+        let sameLineBoxes = allWords.filter { box in
+            box.sentence == target.sentence && abs(box.screenRect.midY - target.screenRect.midY) <= lineHeight
+        }
+        var minX = target.screenRect.minX
+        var maxX = target.screenRect.maxX
+        if let sec = target.secondaryRect {
+            minX = min(minX, sec.minX)
+            maxX = max(maxX, sec.maxX)
+        }
+        for b in sameLineBoxes {
+            minX = min(minX, b.screenRect.minX)
+            maxX = max(maxX, b.screenRect.maxX)
+        }
+        // If the target line is short (e.g. last line of a paragraph), expand slightly using immediately adjacent lines
+        let nearby = allWords.filter { b in
+            abs(b.screenRect.midY - target.screenRect.midY) <= lineHeight * 2.2
+                && b.screenRect.minX >= minX - 80
+                && b.screenRect.minX <= maxX + 40
+        }
+        for b in nearby {
+            if b.screenRect.minX <= maxX + 20 && b.screenRect.maxX >= minX - 20 {
+                minX = min(minX, b.screenRect.minX)
+                maxX = max(maxX, b.screenRect.maxX)
+            }
+        }
+        return (minX, maxX)
+    }
+
+    /// Computes a tight, balanced crop rect adapted to the detected text column's edges (~2 lines above/below the target word).
+    func computeSmartCropRect(around target: RecognizedWordBox, in allWords: [RecognizedWordBox], boundsFrame: CGRect) -> CGRect {
+        let lineHeight = max(target.screenRect.height, 16)
+        let col = targetColumnBounds(for: target, in: allWords)
+        let colMargin = max(lineHeight * 3.0, 56.0)
+
+        var unionRect = target.screenRect
+        if let sec = target.secondaryRect {
+            unionRect = unionRect.union(sec)
+        }
+
+        let targetCenterY = unionRect.midY
+        // Collect words in the same column within ~2.4 lines above and below
+        for box in allWords {
+            let withinY = abs(box.screenRect.midY - targetCenterY) <= lineHeight * 2.6
+            let withinCol = box.screenRect.minX >= (col.minX - colMargin) && box.screenRect.maxX <= (col.maxX + colMargin)
+            if withinY && withinCol {
+                unionRect = unionRect.union(box.screenRect)
+            }
+        }
+
+        let padX: CGFloat = 26
+        let padY: CGFloat = 22
+        var cropW = min(max(unionRect.width + padX * 2, 360), min(720, boundsFrame.width))
+        var cropH = min(max(unionRect.height + padY * 2, 140), min(290, boundsFrame.height))
+
+        // Always ensure both target rects fit inside
+        var mustInclude = target.screenRect
+        if let sec = target.secondaryRect { mustInclude = mustInclude.union(sec) }
+        cropW = max(cropW, min(mustInclude.width + padX * 2, boundsFrame.width))
+        cropH = max(cropH, min(mustInclude.height + padY * 2, boundsFrame.height))
+
+        let centerX = unionRect.midX
+        let centerY = mustInclude.midY
+        let originX = max(boundsFrame.minX, min(boundsFrame.maxX - cropW, centerX - cropW / 2.0))
+        let originY = max(boundsFrame.minY, min(boundsFrame.maxY - cropH, centerY - cropH / 2.0))
+        return CGRect(x: originX, y: originY, width: cropW, height: cropH)
+    }
+
+    /// Combines the clicked line with the line right above and below it in the SAME text column (filtering out sidebars).
+    func buildSurroundingContext(around target: RecognizedWordBox, in allWords: [RecognizedWordBox]) -> String {
+        let targetMidY = target.screenRect.midY
+        let lineHeight = max(target.screenRect.height, 16)
+        let col = targetColumnBounds(for: target, in: allWords)
+        let colTolerance = max(lineHeight * 3.0, 60.0)
+
+        var lineMap: [(midY: CGFloat, text: String)] = []
+        var seen = Set<String>()
+        for box in allWords {
+            let sameBand = abs(box.screenRect.midY - targetMidY) <= lineHeight * 1.9
+            let sameColumn = box.screenRect.minX >= (col.minX - colTolerance) && box.screenRect.maxX <= (col.maxX + colTolerance)
+            if sameBand && sameColumn {
+                let trimmed = box.sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && !seen.contains(trimmed) {
+                    seen.insert(trimmed)
+                    lineMap.append((box.screenRect.midY, trimmed))
+                }
+            }
+        }
+        lineMap.sort { $0.midY > $1.midY }
+        let rawJoined = lineMap.map(\.text).joined(separator: " ")
+        let joined = rawJoined.replacingOccurrences(
+            of: "([A-Za-z])[\\-\u{2010}\u{2011}\u{00AD}]\\s+([A-Za-z])",
+            with: "$1-$2",
+            options: .regularExpression
+        )
+        return joined.isEmpty ? target.sentence : joined
+    }
+
+    // MARK: - Highlighted Screenshot Rendering
+
+    private func encodeHighlightedPNG(image: CGImage, imageFrame: CGRect, highlightRect: CGRect?, secondaryHighlightRect: CGRect? = nil) -> Data? {
+        guard let highlightRect else {
+            return encodePNG(image)
+        }
+
+        let w = image.width
+        let h = image.height
+        guard let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return encodePNG(image)
+        }
+
+        // Draw original screenshot
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        // Map AppKit bottom-left highlight rects into CGContext bottom-left pixel coordinates
+        let scaleX = CGFloat(w) / max(imageFrame.width, 1)
+        let scaleY = CGFloat(h) / max(imageFrame.height, 1)
+        let padX = 5.0 * scaleX
+        let padY = 3.0 * scaleY
+
+        var rectsToDraw: [CGRect] = [highlightRect]
+        if let secondaryHighlightRect {
+            rectsToDraw.append(secondaryHighlightRect)
+        }
+
+        for targetRect in rectsToDraw {
+            let boxRect = CGRect(
+                x: (targetRect.minX - imageFrame.minX) * scaleX - padX,
+                y: (targetRect.minY - imageFrame.minY) * scaleY - padY,
+                width: targetRect.width * scaleX + padX * 2.0,
+                height: targetRect.height * scaleY + padY * 2.0
+            )
+
+            let radius = min(6.0 * scaleX, boxRect.height / 3.0)
+            let path = CGPath(roundedRect: boxRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+            // Translucent warm yellow highlight + crisp border (visible on both light and dark themes)
+            ctx.saveGState()
+            ctx.setFillColor(CGColor(red: 1.0, green: 0.84, blue: 0.0, alpha: 0.30))
+            ctx.addPath(path)
+            ctx.fillPath()
+
+            ctx.setStrokeColor(CGColor(red: 1.0, green: 0.72, blue: 0.0, alpha: 0.95))
+            ctx.setLineWidth(max(2.0, 2.2 * scaleX))
+            ctx.addPath(path)
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+
+        guard let rendered = ctx.makeImage() else { return encodePNG(image) }
+        return encodePNG(rendered)
+    }
+
+    private func captureContextScreenshot(around cursor: NSPoint, screenFrame: CGRect, highlightWord: String) -> Data? {
+        let cropW = min(960, screenFrame.width)
+        let cropH = min(480, screenFrame.height)
+        let rect = CGRect(
+            x: max(screenFrame.minX, min(screenFrame.maxX - cropW, cursor.x - cropW / 2.0)),
+            y: max(screenFrame.minY, min(screenFrame.maxY - cropH, cursor.y - cropH / 2.0)),
+            width: cropW,
+            height: cropH
+        )
+        guard let img = captureRegionImage(cocoaRect: rect) else { return nil }
+        return encodePNG(img)
+    }
+
+    // MARK: - Fast Screen Capture via /usr/sbin/screencapture
+
+    private func captureScreenImage(for screen: NSScreen?) -> CGImage? {
+        guard let screen = screen ?? NSScreen.main ?? NSScreen.screens.first else { return nil }
+        return captureRegionImage(cocoaRect: screen.frame)
+    }
+
+    private func captureRegionImage(cocoaRect: CGRect) -> CGImage? {
+        guard let primaryScreen = NSScreen.screens.first else { return nil }
+        let primaryHeight = primaryScreen.frame.height
+
+        let cgX = Int(cocoaRect.minX.rounded())
+        let cgY = Int((primaryHeight - cocoaRect.maxY).rounded())
+        let cgW = max(16, Int(cocoaRect.width.rounded()))
+        let cgH = max(16, Int(cocoaRect.height.rounded()))
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lookupper_cap_\(UUID().uuidString).jpg")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        process.arguments = ["-x", "-t", "jpg", "-R", "\(cgX),\(cgY),\(cgW),\(cgH)", tempURL.path]
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0,
+                  let data = try? Data(contentsOf: tempURL),
+                  let nsImage = NSImage(data: data),
+                  let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                return nil
+            }
+            return cgImage
+        } catch {
+            return nil
+        }
+    }
+
+    private func downscaleForFastOCR(_ image: CGImage, maxDimension: CGFloat) -> CGImage? {
+        let w = CGFloat(image.width)
+        let h = CGFloat(image.height)
+        let longest = max(w, h)
+        guard longest > maxDimension else { return image }
+
+        let scale = maxDimension / longest
+        let newW = Int((w * scale).rounded())
+        let newH = Int((h * scale).rounded())
+
+        guard let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: newW,
+                height: newH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return image
+        }
+        ctx.interpolationQuality = .medium
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: newW, height: newH))
+        return ctx.makeImage()
+    }
+
+    private func encodePNG(_ image: CGImage) -> Data? {
+        let rep = NSBitmapImageRep(cgImage: image)
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    // MARK: - Vision OCR
+
+    private func recognizeWords(in cgImage: CGImage, regionFrame: CGRect, fastMode: Bool) async -> [RecognizedWordBox] {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let request = VNRecognizeTextRequest { req, _ in
+                    guard let observations = req.results as? [VNRecognizedTextObservation], !observations.isEmpty else {
+                        continuation.resume(returning: [])
+                        return
+                    }
+
+                    struct LineToken {
+                        var word: String
+                        let rawToken: String
+                        let rect: CGRect
+                        var secondaryRect: CGRect?
+                    }
+                    struct OCRLine {
+                        let fullLine: String
+                        let lineRect: CGRect
+                        var tokens: [LineToken]
+                    }
+
+                    let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "()[]{}<>.,;:!?\"`/\\|=+*&^%$#@~"))
+                    var lines: [OCRLine] = []
+
+                    for obs in observations {
+                        guard let candidate = obs.topCandidates(1).first else { continue }
+                        let fullLine = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !fullLine.isEmpty else { continue }
+
+                        let lineBox = obs.boundingBox
+                        let lineRect = CGRect(
+                            x: regionFrame.minX + lineBox.minX * regionFrame.width,
+                            y: regionFrame.minY + lineBox.minY * regionFrame.height,
+                            width: lineBox.width * regionFrame.width,
+                            height: lineBox.height * regionFrame.height
+                        )
+
+                        let text = candidate.string
+                        var searchStart = text.startIndex
+                        let rawTokens = text.components(separatedBy: separators).filter { !$0.isEmpty }
+                        var lineTokens: [LineToken] = []
+
+                        for rawToken in rawTokens {
+                            guard let range = text.range(of: rawToken, range: searchStart..<text.endIndex) else { continue }
+                            searchStart = range.upperBound
+
+                            let cleaned = Self.normalizeOCRToken(rawToken)
+                            guard cleaned.count >= 2 else { continue }
+
+                            if let box = try? candidate.boundingBox(for: range)?.boundingBox {
+                                let rect = CGRect(
+                                    x: regionFrame.minX + box.minX * regionFrame.width,
+                                    y: regionFrame.minY + box.minY * regionFrame.height,
+                                    width: box.width * regionFrame.width,
+                                    height: box.height * regionFrame.height
+                                )
+                                lineTokens.append(LineToken(word: cleaned, rawToken: rawToken, rect: rect, secondaryRect: nil))
+                            }
+                        }
+
+                        if !lineTokens.isEmpty {
+                            lines.append(OCRLine(fullLine: fullLine, lineRect: lineRect, tokens: lineTokens))
+                        }
+                    }
+
+                    // Sort lines top-to-bottom (AppKit Y increases upward) so line-break hyphens can be stitched
+                    lines.sort { $0.lineRect.midY > $1.lineRect.midY }
+
+                    let trailingHyphens = CharacterSet(charactersIn: "-\u{2010}\u{2011}\u{2012}\u{2013}\u{00AD}")
+                    if lines.count >= 2 {
+                        for i in 0..<(lines.count - 1) {
+                            guard let lastIdx = lines[i].tokens.indices.last else { continue }
+                            let curLine = lines[i]
+                            let rawEnd = curLine.tokens[lastIdx].rawToken
+                            guard let lastScalar = rawEnd.unicodeScalars.last,
+                                  trailingHyphens.contains(lastScalar) else {
+                                continue
+                            }
+
+                            // Find the closest next line below in the SAME text column (matching left margin, ignoring sidebars)
+                            var matchedNextLineIdx: Int? = nil
+                            var bestVerticalGap = CGFloat.greatestFiniteMagnitude
+
+                            for j in (i + 1)..<lines.count {
+                                let candidateLine = lines[j]
+                                let lineHeight = max(curLine.lineRect.height, candidateLine.lineRect.height, 12.0)
+                                let verticalGap = curLine.lineRect.minY - candidateLine.lineRect.maxY
+
+                                // Lines are sorted top-to-bottom; stop scanning once too far below
+                                if verticalGap > lineHeight * 2.2 { break }
+                                guard verticalGap >= -lineHeight * 0.4 else { continue }
+
+                                // Must align with the same column's left edge (handles paragraph indentation too)
+                                let leftMarginDelta = abs(candidateLine.lineRect.minX - curLine.lineRect.minX)
+                                let maxAllowedIndent = max(lineHeight * 3.5, 65.0)
+                                guard leftMarginDelta <= maxAllowedIndent,
+                                      candidateLine.lineRect.maxX > curLine.lineRect.minX else {
+                                    continue
+                                }
+
+                                if verticalGap < bestVerticalGap {
+                                    bestVerticalGap = verticalGap
+                                    matchedNextLineIdx = j
+                                }
+                            }
+
+                            guard let j = matchedNextLineIdx,
+                                  let firstNextIdx = lines[j].tokens.indices.first else { continue }
+
+                            let firstPart = curLine.tokens[lastIdx].word.trimmingCharacters(in: trailingHyphens)
+                            let secondPart = lines[j].tokens[firstNextIdx].word.trimmingCharacters(in: trailingHyphens)
+                            guard firstPart.count >= 2, secondPart.count >= 2,
+                                  secondPart.first?.isLetter == true else {
+                                continue
+                            }
+
+                            let stitched = Self.resolveHyphenatedWord(firstPart: firstPart, secondPart: secondPart)
+                            let rectA = curLine.tokens[lastIdx].rect
+                            let rectB = lines[j].tokens[firstNextIdx].rect
+
+                            lines[i].tokens[lastIdx].word = stitched
+                            lines[i].tokens[lastIdx].secondaryRect = rectB
+                            lines[j].tokens[firstNextIdx].word = stitched
+                            lines[j].tokens[firstNextIdx].secondaryRect = rectA
+                        }
+                    }
+
+                    var results: [RecognizedWordBox] = []
+                    for line in lines {
+                        for tok in line.tokens {
+                            let finalWord = tok.word.trimmingCharacters(in: trailingHyphens)
+                            guard finalWord.count >= 2 else { continue }
+                            results.append(RecognizedWordBox(
+                                word: finalWord,
+                                sentence: line.fullLine,
+                                screenRect: tok.rect,
+                                secondaryRect: tok.secondaryRect
+                            ))
+                        }
+                    }
+                    continuation.resume(returning: results)
+                }
+
+                request.recognitionLevel = fastMode ? .fast : .accurate
+                request.usesLanguageCorrection = !fastMode
+                request.minimumTextHeight = fastMode ? 0.008 : 0.012
+
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                do {
+                    try handler.perform([request])
+                } catch {
+                    continuation.resume(returning: [])
+                }
+            }
+        }
+    }
+
+    private func findWordUnderCursor(cursor: NSPoint, in boxes: [RecognizedWordBox], maxDistance: CGFloat) -> RecognizedWordBox? {
+        var best: RecognizedWordBox?
+        var bestDist = CGFloat.greatestFiniteMagnitude
+
+        for box in boxes {
+            let expanded = box.screenRect.insetBy(dx: -4, dy: -4)
+            if expanded.contains(cursor) {
+                return box
+            }
+            let d = distance(from: cursor, to: box.screenRect)
+            if d < bestDist && d <= maxDistance {
+                bestDist = d
+                best = box
+            }
+        }
+        return best
+    }
+
+    private func distance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return hypot(dx, dy)
+    }
+
+    private static func normalizeOCRToken(_ raw: String) -> String {
+        let keepChars = CharacterSet(charactersIn: "-\u{2010}\u{2011}\u{00AD}'’")
+        let punctuation = CharacterSet.punctuationCharacters.subtracting(keepChars)
+        let cleaned = raw.trimmingCharacters(in: punctuation.union(.whitespacesAndNewlines))
+        if cleaned.allSatisfy({ $0.isNumber || $0 == "." || $0 == "-" }) {
+            return ""
+        }
+        return cleaned
+    }
+
+    private static func resolveHyphenatedWord(firstPart: String, secondPart: String) -> String {
+        let solid = firstPart + secondPart
+        let hyphenated = "\(firstPart)-\(secondPart)"
+        if DictionaryService.shared.hasOfflineDefinition(solid) {
+            return solid
+        }
+        if DictionaryService.shared.hasOfflineDefinition(hyphenated) {
+            return hyphenated
+        }
+        return hyphenated
+    }
+
+    // MARK: - Accessibility Selection Capture
+
+    private func captureViaAccessibility() -> (selected: String, context: String)? {
+        guard Self.hasAccessibilityPermission(prompt: false) else { return nil }
+
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
+              let focusedObj else {
+            return nil
+        }
+        let focusedElement = focusedObj as! AXUIElement
+
+        var selectedObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focusedElement, kAXSelectedTextAttribute as CFString, &selectedObj) == .success,
+              let selectedText = selectedObj as? String else {
+            return nil
+        }
+
+        let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        var contextSentence = ""
+        var valueObj: CFTypeRef?
+        var rangeObj: CFTypeRef?
+        if AXUIElementCopyAttributeValue(focusedElement, kAXValueAttribute as CFString, &valueObj) == .success,
+           let fullText = valueObj as? String,
+           AXUIElementCopyAttributeValue(focusedElement, kAXSelectedTextRangeAttribute as CFString, &rangeObj) == .success,
+           let axVal = rangeObj {
+            var cfRange = CFRange(location: 0, length: 0)
+            if AXValueGetValue(axVal as! AXValue, .cfRange, &cfRange) {
+                contextSentence = extractSentence(from: fullText, around: cfRange)
+            }
+        }
+
+        return (trimmed, contextSentence)
+    }
+
+    private func extractSentence(from text: String, around range: CFRange) -> String {
+        let nsText = text as NSString
+        guard range.location >= 0, range.location < nsText.length else { return "" }
+
+        let searchStart = max(0, range.location - 200)
+        let searchEnd = min(nsText.length, range.location + range.length + 200)
+        let windowRange = NSRange(location: searchStart, length: searchEnd - searchStart)
+        let windowStr = nsText.substring(with: windowRange)
+
+        let relativePos = range.location - searchStart
+        let delimiters = CharacterSet(charactersIn: ".!?\n\r。！？")
+
+        var sentenceStart = 0
+        var idx = relativePos
+        while idx > 0 {
+            let prevIndex = windowStr.index(windowStr.startIndex, offsetBy: min(idx - 1, windowStr.count - 1))
+            if windowStr[prevIndex].unicodeScalars.allSatisfy({ delimiters.contains($0) }) {
+                sentenceStart = idx
+                break
+            }
+            idx -= 1
+        }
+
+        var sentenceEnd = windowStr.count
+        var fwd = min(relativePos + range.length, windowStr.count)
+        while fwd < windowStr.count {
+            let curIndex = windowStr.index(windowStr.startIndex, offsetBy: fwd)
+            if windowStr[curIndex].unicodeScalars.allSatisfy({ delimiters.contains($0) }) {
+                sentenceEnd = min(fwd + 1, windowStr.count)
+                break
+            }
+            fwd += 1
+        }
+
+        let startIndex = windowStr.index(windowStr.startIndex, offsetBy: min(sentenceStart, windowStr.count))
+        let endIndex = windowStr.index(windowStr.startIndex, offsetBy: min(max(sentenceStart, sentenceEnd), windowStr.count))
+        return String(windowStr[startIndex..<endIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - Fast Polling Clipboard Fallback (~15-30ms)
+
+    private func captureViaSimulatedCopy() async -> String? {
+        guard Self.hasAccessibilityPermission(prompt: false) else { return nil }
+
+        let pasteboard = NSPasteboard.general
+        let priorChangeCount = pasteboard.changeCount
+        let savedItems: [[NSPasteboard.PasteboardType: Data]] = (pasteboard.pasteboardItems ?? []).map { item in
+            var dict: [NSPasteboard.PasteboardType: Data] = [:]
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    dict[type] = data
+                }
+            }
+            return dict
+        }
+
+        let source = CGEventSource(stateID: .hidSystemState)
+        let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0x08, keyDown: true) // C
+        keyDown?.flags = .maskCommand
+        let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0x08, keyDown: false)
+        keyUp?.flags = .maskCommand
+        keyDown?.post(tap: .cghidEventTap)
+        keyUp?.post(tap: .cghidEventTap)
+
+        for _ in 0..<5 {
+            try? await Task.sleep(nanoseconds: 15_000_000)
+            if pasteboard.changeCount != priorChangeCount {
+                break
+            }
+        }
+
+        var copied: String?
+        if pasteboard.changeCount != priorChangeCount {
+            copied = pasteboard.string(forType: .string)
+            pasteboard.clearContents()
+            let restoredItems: [NSPasteboardItem] = savedItems.map { dict in
+                let item = NSPasteboardItem()
+                for (type, data) in dict {
+                    item.setData(data, forType: type)
+                }
+                return item
+            }
+            if !restoredItems.isEmpty {
+                pasteboard.writeObjects(restoredItems)
+            }
+        }
+
+        return copied
+    }
+
+    private func normalizeSelectedWord(_ raw: String) -> String {
+        // Stitch line-break hyphenated selections such as "bar-\ncoded" -> "bar-coded"
+        let dewrapped = raw.replacingOccurrences(
+            of: "([A-Za-z])[\\-\u{2010}\u{2011}\u{00AD}]\\s*[\\r\\n]+\\s*([A-Za-z])",
+            with: "$1-$2",
+            options: .regularExpression
+        )
+        let trimmed = dewrapped.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let punctuation = CharacterSet.punctuationCharacters.subtracting(CharacterSet(charactersIn: "-'’"))
+        let cleaned = trimmed
+            .trimmingCharacters(in: punctuation.union(.whitespacesAndNewlines))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-\u{2010}\u{2011}\u{00AD}"))
+        let words = cleaned.split(separator: " ")
+        if words.count > 4 {
+            return String(words.first ?? "")
+        }
+        return cleaned
+    }
+}

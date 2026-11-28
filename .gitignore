@@ -1,0 +1,23 @@
+# macOS Finder metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Xcode user-specific files and build output
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# Output created by build_app.sh
+/build/
+
+.agents/
+.vscode/
+.DS_Store
+build/
+.build/
+Sources.zip
