@@ -8,13 +8,27 @@
 
 Muninn is a lightweight, native macOS menu-bar dictionary, on-device OCR reader, and Anki exporter — inspired by [Lookupper for Windows](https://lookupper.com/) and named after Odin's raven of memory.
 
-&lt;!-- Tip: Drag your popup &amp; Anki card screenshots into a GitHub issue or docs/ folder and replace the placeholders below --&gt;
-&lt;!--
-&lt;p align=&quot;center&quot;&gt;
-  &lt;img src=&quot;docs/demo-popup.png&quot; width=&quot;46%&quot; alt=&quot;Muninn floating lookup popup&quot; /&gt;
-  &lt;img src=&quot;docs/demo-anki.png&quot; width=&quot;46%&quot; alt=&quot;Exported Muninn Anki card&quot; /&gt;
-&lt;/p&gt;
---&gt;
+## Demo
+
+Press `⌘D` on any word, anywhere on screen — definitions stream in, and a single `⌘S` saves the card with its highlighted screenshot:
+
+<p align="center">
+  <img src="docs/demo-lookup.gif" alt="Lookup popup for the word grind, showing offline definitions and a Saved to Collection confirmation" />
+</p>
+
+Review and edit every saved word, its context sentence and screenshot in one place — then export to Anki:
+
+<p align="center">
+  <img src="docs/demo-collection.gif" alt="Word Collection window with the Anki card preview for shakeout" />
+</p>
+
+Quick lookup, full-screen clickable OCR, the collection, and settings are one click away in the menu bar:
+
+<p align="center">
+  <img src="docs/demo-menu.gif" width="46%" alt="Muninn menu bar panel" />
+</p>
+
+---
 
 ## Why Muninn?
 

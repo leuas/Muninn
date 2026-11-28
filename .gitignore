@@ -21,3 +21,6 @@ xcuserdata/
 build/
 .build/
 Sources.zip
+
+# Raw demo screen recordings; the published GIFs live in docs/
+demo/*.mov
