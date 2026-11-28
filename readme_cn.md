@@ -115,6 +115,20 @@ Muninn 开箱即用，也支持在 **Settings → AI Translation & Context API**
 | **CSV 表格（`.csv`）** | 导出完整字段，方便导入 Excel、Notion 或 Quizlet。 |
 | **AnkiConnect** | 保持 Anki 桌面端运行（`http://127.0.0.1:8765`），一键直接同步入库。 |
 
+## Q&A
+
+### 这是不是又是拿AI做的app？
+
+是的
+
+### 为什么会有这个项目
+
+因为Lookupper的mac版不好用
+
+### 我怎么知道里面没病毒
+
+扔给AI，让AI分析
+
 ## 开源协议
 
 MIT — 详见 [LICENSE](https://www.google.com/search?q=LICENSE)。
