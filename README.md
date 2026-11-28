@@ -115,6 +115,23 @@ Open **Word Collection** from the menu bar to search, filter (**All / Unexported
 | **CSV (`.csv`)** | Spreadsheets, Notion, or Quizlet. |
 | **AnkiConnect** | One-click sync directly into a running Anki Desktop (`http://127.0.0.1:8765`). |
 
+
+## Q&A
+
+### Is it another AI slop?
+
+Yes.
+
+### Why does this project exsit?
+
+Because Lookupper's mac version is kinda ..... out-of-date.
+
+
+### How do I know if it's safe to use?
+
+Just throw this project to AI, I'm pretty sure it would tell you the answer.
+
+
 ## License
 
 MIT — see [LICENSE](https://www.google.com/search?q=LICENSE).
