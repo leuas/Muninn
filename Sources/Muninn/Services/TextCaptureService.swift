@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import ImageIO
 import Vision
 
 struct RecognizedWordBox: Identifiable, Equatable {
@@ -38,6 +39,32 @@ final class TextCaptureService {
 
     private init() {}
 
+    /// Pre-loads Apple Vision OCR models on the Neural Engine/GPU in the background at app launch
+    /// so the very first shortcut lookup doesn't hit a 1.5–3s cold-start stall.
+    func warmUpOCR() {
+        DispatchQueue.global(qos: .utility).async {
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil,
+                width: 64,
+                height: 32,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return }
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 32))
+            guard let dummyImage = ctx.makeImage() else { return }
+
+            let req = VNRecognizeTextRequest()
+            req.recognitionLevel = .accurate
+            req.usesLanguageCorrection = true
+            let handler = VNImageRequestHandler(cgImage: dummyImage, options: [:])
+            try? handler.perform([req])
+        }
+    }
+
     static func hasAccessibilityPermission(prompt: Bool = false) -> Bool {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
         return AXIsProcessTrustedWithOptions(options)
@@ -51,18 +78,41 @@ final class TextCaptureService {
         _ = CGRequestScreenCaptureAccess()
     }
 
-    func capture(mode: CaptureMode, includeScreenshot: Bool) async -> CapturedContext {
+    private struct ScreenSnapshot {
+        let cursor: NSPoint
+        let frontApp: String
+        let screenFrame: CGRect
+        let primaryScreenHeight: CGFloat
+    }
+
+    @MainActor
+    private func snapshotScreenState() -> ScreenSnapshot {
         let cursor = NSEvent.mouseLocation
         let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
         let activeScreen = NSScreen.screens.first(where: { NSMouseInRect(cursor, $0.frame, false) }) ?? NSScreen.main
         let screenFrame = activeScreen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? screenFrame.height
+        return ScreenSnapshot(
+            cursor: cursor,
+            frontApp: frontApp,
+            screenFrame: screenFrame,
+            primaryScreenHeight: primaryHeight
+        )
+    }
+
+    func capture(mode: CaptureMode, includeScreenshot: Bool) async -> CapturedContext {
+        let snap = await snapshotScreenState()
+        let cursor = snap.cursor
+        let frontApp = snap.frontApp
+        let screenFrame = snap.screenFrame
+        let primaryHeight = snap.primaryScreenHeight
 
         // 1. FAST PATH: Selected text via Accessibility (~2ms) or fast clipboard poll (~15-30ms)
         if mode == .selectionOnly || mode == .auto {
             if let axResult = captureViaAccessibility() {
                 let word = normalizeSelectedWord(axResult.selected)
                 if !word.isEmpty {
-                    let cropPNG = includeScreenshot ? captureContextScreenshot(around: cursor, screenFrame: screenFrame, highlightWord: word) : nil
+                    let cropPNG = includeScreenshot ? captureContextScreenshot(around: cursor, screenFrame: screenFrame, primaryHeight: primaryHeight, highlightWord: word) : nil
                     return CapturedContext(
                         word: word,
                         contextSentence: axResult.context,
@@ -81,7 +131,7 @@ final class TextCaptureService {
                 let word = normalizeSelectedWord(clipText)
                 if !word.isEmpty {
                     let context = clipText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let cropPNG = includeScreenshot ? captureContextScreenshot(around: cursor, screenFrame: screenFrame, highlightWord: word) : nil
+                    let cropPNG = includeScreenshot ? captureContextScreenshot(around: cursor, screenFrame: screenFrame, primaryHeight: primaryHeight, highlightWord: word) : nil
                     return CapturedContext(
                         word: word,
                         contextSentence: context.count > word.count ? context : "",
@@ -107,8 +157,9 @@ final class TextCaptureService {
                 height: stripH
             )
 
-            if let stripImg = captureRegionImage(cocoaRect: stripFrame) {
-                let stripWords = await recognizeWords(in: stripImg, regionFrame: stripFrame, fastMode: false)
+            if let stripImg = captureRegionImage(cocoaRect: stripFrame, primaryHeight: primaryHeight) {
+                let ocrStripImg = downscaleForFastOCR(stripImg, maxDimension: 1800) ?? stripImg
+                let stripWords = await recognizeWords(in: ocrStripImg, regionFrame: stripFrame, fastMode: false)
                 if let hit = findWordUnderCursor(cursor: cursor, in: stripWords, maxDistance: 18.0) {
                     let fullContext = buildSurroundingContext(around: hit, in: stripWords)
                     let smartRect = computeSmartCropRect(around: hit, in: stripWords, boundsFrame: stripFrame)
@@ -136,7 +187,7 @@ final class TextCaptureService {
             }
 
             // 3. FALLBACK: No word under cursor -> scan full screen (fast JPEG + downscaled 1x OCR ~300ms)
-            if let fullImg = captureScreenImage(for: activeScreen) {
+            if let fullImg = captureRegionImage(cocoaRect: screenFrame, primaryHeight: primaryHeight) {
                 let ocrImg = downscaleForFastOCR(fullImg, maxDimension: 1800) ?? fullImg
                 let allWords = await recognizeWords(in: ocrImg, regionFrame: screenFrame, fastMode: true)
                 return CapturedContext(
@@ -167,12 +218,13 @@ final class TextCaptureService {
     }
 
     func scanFullScreenNow() async -> CapturedContext {
-        let cursor = NSEvent.mouseLocation
-        let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
-        let activeScreen = NSScreen.screens.first(where: { NSMouseInRect(cursor, $0.frame, false) }) ?? NSScreen.main
-        let screenFrame = activeScreen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let snap = await snapshotScreenState()
+        let cursor = snap.cursor
+        let frontApp = snap.frontApp
+        let screenFrame = snap.screenFrame
+        let primaryHeight = snap.primaryScreenHeight
 
-        guard let fullImg = captureScreenImage(for: activeScreen) else {
+        guard let fullImg = captureRegionImage(cocoaRect: screenFrame, primaryHeight: primaryHeight) else {
             return CapturedContext(
                 word: "",
                 contextSentence: "",
@@ -420,7 +472,7 @@ final class TextCaptureService {
         return encodePNG(rendered)
     }
 
-    private func captureContextScreenshot(around cursor: NSPoint, screenFrame: CGRect, highlightWord: String) -> Data? {
+    private func captureContextScreenshot(around cursor: NSPoint, screenFrame: CGRect, primaryHeight: CGFloat, highlightWord: String) -> Data? {
         let cropW = min(960, screenFrame.width)
         let cropH = min(480, screenFrame.height)
         let rect = CGRect(
@@ -429,28 +481,20 @@ final class TextCaptureService {
             width: cropW,
             height: cropH
         )
-        guard let img = captureRegionImage(cocoaRect: rect) else { return nil }
+        guard let img = captureRegionImage(cocoaRect: rect, primaryHeight: primaryHeight) else { return nil }
         return encodePNG(img)
     }
 
-    // MARK: - Fast Screen Capture via /usr/sbin/screencapture
+    // MARK: - Thread-Safe Screen Capture via /usr/sbin/screencapture + ImageIO
 
-    private func captureScreenImage(for screen: NSScreen?) -> CGImage? {
-        guard let screen = screen ?? NSScreen.main ?? NSScreen.screens.first else { return nil }
-        return captureRegionImage(cocoaRect: screen.frame)
-    }
-
-    private func captureRegionImage(cocoaRect: CGRect) -> CGImage? {
-        guard let primaryScreen = NSScreen.screens.first else { return nil }
-        let primaryHeight = primaryScreen.frame.height
-
+    private func captureRegionImage(cocoaRect: CGRect, primaryHeight: CGFloat) -> CGImage? {
         let cgX = Int(cocoaRect.minX.rounded())
         let cgY = Int((primaryHeight - cocoaRect.maxY).rounded())
         let cgW = max(16, Int(cocoaRect.width.rounded()))
         let cgH = max(16, Int(cocoaRect.height.rounded()))
 
         let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("lookupper_cap_\(UUID().uuidString).jpg")
+            .appendingPathComponent("muninn_cap_\(UUID().uuidString).jpg")
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
         let process = Process()
@@ -462,8 +506,8 @@ final class TextCaptureService {
             process.waitUntilExit()
             guard process.terminationStatus == 0,
                   let data = try? Data(contentsOf: tempURL),
-                  let nsImage = NSImage(data: data),
-                  let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
                 return nil
             }
             return cgImage
@@ -500,8 +544,13 @@ final class TextCaptureService {
     }
 
     private func encodePNG(_ image: CGImage) -> Data? {
-        let rep = NSBitmapImageRep(cgImage: image)
-        return rep.representation(using: .png, properties: [:])
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, image, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
     }
 
     // MARK: - Vision OCR
@@ -509,11 +558,23 @@ final class TextCaptureService {
     private func recognizeWords(in cgImage: CGImage, regionFrame: CGRect, fastMode: Bool) async -> [RecognizedWordBox] {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let request = VNRecognizeTextRequest { req, _ in
-                    guard let observations = req.results as? [VNRecognizedTextObservation], !observations.isEmpty else {
-                        continuation.resume(returning: [])
-                        return
-                    }
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = fastMode ? .fast : .accurate
+                request.usesLanguageCorrection = !fastMode
+                request.minimumTextHeight = fastMode ? 0.008 : 0.012
+
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                do {
+                    try handler.perform([request])
+                } catch {
+                    continuation.resume(returning: [])
+                    return
+                }
+
+                guard let observations = request.results, !observations.isEmpty else {
+                    continuation.resume(returning: [])
+                    return
+                }
 
                     struct LineToken {
                         var word: String
@@ -646,19 +707,7 @@ final class TextCaptureService {
                             ))
                         }
                     }
-                    continuation.resume(returning: results)
-                }
-
-                request.recognitionLevel = fastMode ? .fast : .accurate
-                request.usesLanguageCorrection = !fastMode
-                request.minimumTextHeight = fastMode ? 0.008 : 0.012
-
-                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-                do {
-                    try handler.perform([request])
-                } catch {
-                    continuation.resume(returning: [])
-                }
+                continuation.resume(returning: results)
             }
         }
     }
@@ -717,7 +766,8 @@ final class TextCaptureService {
         let systemWide = AXUIElementCreateSystemWide()
         var focusedObj: CFTypeRef?
         guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
-              let focusedObj else {
+              let focusedObj,
+              CFGetTypeID(focusedObj) == AXUIElementGetTypeID() else {
             return nil
         }
         let focusedElement = focusedObj as! AXUIElement
@@ -737,7 +787,8 @@ final class TextCaptureService {
         if AXUIElementCopyAttributeValue(focusedElement, kAXValueAttribute as CFString, &valueObj) == .success,
            let fullText = valueObj as? String,
            AXUIElementCopyAttributeValue(focusedElement, kAXSelectedTextRangeAttribute as CFString, &rangeObj) == .success,
-           let axVal = rangeObj {
+           let axVal = rangeObj,
+           CFGetTypeID(axVal) == AXValueGetTypeID() {
             var cfRange = CFRange(location: 0, length: 0)
             if AXValueGetValue(axVal as! AXValue, .cfRange, &cfRange) {
                 contextSentence = extractSentence(from: fullText, around: cfRange)
@@ -749,45 +800,52 @@ final class TextCaptureService {
 
     private func extractSentence(from text: String, around range: CFRange) -> String {
         let nsText = text as NSString
-        guard range.location >= 0, range.location < nsText.length else { return "" }
+        guard nsText.length > 0,
+              range.location >= 0,
+              range.length >= 0,
+              range.location < nsText.length else { return "" }
 
+        let safeLen = min(range.length, nsText.length - range.location)
         let searchStart = max(0, range.location - 200)
-        let searchEnd = min(nsText.length, range.location + range.length + 200)
+        let searchEnd = min(nsText.length, range.location + safeLen + 200)
+        guard searchEnd > searchStart else { return "" }
+
         let windowRange = NSRange(location: searchStart, length: searchEnd - searchStart)
         let windowStr = nsText.substring(with: windowRange)
+        let chars = Array(windowStr)
+        guard !chars.isEmpty else { return "" }
 
-        let relativePos = range.location - searchStart
+        let relativePos = max(0, min(range.location - searchStart, chars.count))
+        let endAnchor = max(relativePos, min(relativePos + safeLen, chars.count))
         let delimiters = CharacterSet(charactersIn: ".!?\n\r。！？")
 
         var sentenceStart = 0
         var idx = relativePos
         while idx > 0 {
-            let prevIndex = windowStr.index(windowStr.startIndex, offsetBy: min(idx - 1, windowStr.count - 1))
-            if windowStr[prevIndex].unicodeScalars.allSatisfy({ delimiters.contains($0) }) {
+            if chars[idx - 1].unicodeScalars.allSatisfy({ delimiters.contains($0) }) {
                 sentenceStart = idx
                 break
             }
             idx -= 1
         }
 
-        var sentenceEnd = windowStr.count
-        var fwd = min(relativePos + range.length, windowStr.count)
-        while fwd < windowStr.count {
-            let curIndex = windowStr.index(windowStr.startIndex, offsetBy: fwd)
-            if windowStr[curIndex].unicodeScalars.allSatisfy({ delimiters.contains($0) }) {
-                sentenceEnd = min(fwd + 1, windowStr.count)
+        var sentenceEnd = chars.count
+        var fwd = endAnchor
+        while fwd < chars.count {
+            if chars[fwd].unicodeScalars.allSatisfy({ delimiters.contains($0) }) {
+                sentenceEnd = min(fwd + 1, chars.count)
                 break
             }
             fwd += 1
         }
 
-        let startIndex = windowStr.index(windowStr.startIndex, offsetBy: min(sentenceStart, windowStr.count))
-        let endIndex = windowStr.index(windowStr.startIndex, offsetBy: min(max(sentenceStart, sentenceEnd), windowStr.count))
-        return String(windowStr[startIndex..<endIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard sentenceStart < sentenceEnd else { return "" }
+        return String(chars[sentenceStart..<sentenceEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    // MARK: - Fast Polling Clipboard Fallback (~15-30ms)
+    // MARK: - Fast Polling Clipboard Fallback (~15-30ms, strictly on @MainActor for NSPasteboard safety)
 
+    @MainActor
     private func captureViaSimulatedCopy() async -> String? {
         guard Self.hasAccessibilityPermission(prompt: false) else { return nil }
 

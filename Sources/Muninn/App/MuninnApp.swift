@@ -35,6 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let hotkeyManager = GlobalHotkeyManager()
     private let popupViewModel = LookupPopupViewModel()
+    private var activeCaptureTask: Task<Void, Never>?
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -56,6 +61,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if !TextCaptureService.hasAccessibilityPermission(prompt: false) {
             _ = TextCaptureService.hasAccessibilityPermission(prompt: true)
+        }
+
+        // Pre-warm Vision OCR, macOS Dictionary/NLTagger, and floating NSPanel right after launch
+        // so the first lookup after restarting is just as fast as subsequent ones.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.ensureLookupPanel(expanded: true)
+            TextCaptureService.shared.warmUpOCR()
+            DictionaryService.shared.warmUp()
         }
     }
 
@@ -134,15 +147,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleGlobalShortcutTriggered() {
+        activeCaptureTask?.cancel()
         hideOCROverlay()
         hideLookupPanel()
         let settings = SettingsStore.shared
 
-        Task { @MainActor in
+        activeCaptureTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             let captured = await TextCaptureService.shared.capture(
                 mode: settings.captureMode,
                 includeScreenshot: settings.captureScreenshotOnLookup
             )
+            guard !Task.isCancelled else { return }
 
             if !captured.word.isEmpty {
                 self.popupViewModel.performLookup(captured: captured)
@@ -258,47 +274,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showLookupPanel(near: NSEvent.mouseLocation, expanded: true)
     }
 
+    private func ensureLookupPanel(expanded: Bool) {
+        guard lookupPanel == nil else { return }
+        let panel = FloatingLookupPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: expanded ? 460 : 110),
+            styleMask: [.nonactivatingPanel, .borderless],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.animationBehavior = .utilityWindow
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let host = NSHostingView(
+            rootView: LookupPopupView(
+                viewModel: popupViewModel,
+                onScanScreen: { [weak self] in
+                    self?.triggerFullScreenOCR()
+                },
+                onOpenCollection: { [weak self] in
+                    self?.hideLookupPanel()
+                    self?.openCollectionWindow()
+                },
+                onOpenSettings: { [weak self] in
+                    self?.hideLookupPanel()
+                    self?.openSettingsWindow()
+                },
+                onClose: { [weak self] in
+                    self?.hideLookupPanel()
+                }
+            )
+        )
+        panel.contentView = host
+        self.lookupPanel = panel
+    }
+
     private func showLookupPanel(near point: NSPoint, expanded: Bool) {
         self.lastAnchorPoint = point
-
-        if lookupPanel == nil {
-            let panel = FloatingLookupPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 460, height: expanded ? 460 : 110),
-                styleMask: [.nonactivatingPanel, .borderless],
-                backing: .buffered,
-                defer: false
-            )
-            panel.isFloatingPanel = true
-            panel.level = .floating
-            panel.backgroundColor = .clear
-            panel.isOpaque = false
-            panel.hasShadow = true
-            panel.hidesOnDeactivate = false
-            panel.animationBehavior = .utilityWindow
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-
-            let host = NSHostingView(
-                rootView: LookupPopupView(
-                    viewModel: popupViewModel,
-                    onScanScreen: { [weak self] in
-                        self?.triggerFullScreenOCR()
-                    },
-                    onOpenCollection: { [weak self] in
-                        self?.hideLookupPanel()
-                        self?.openCollectionWindow()
-                    },
-                    onOpenSettings: { [weak self] in
-                        self?.hideLookupPanel()
-                        self?.openSettingsWindow()
-                    },
-                    onClose: { [weak self] in
-                        self?.hideLookupPanel()
-                    }
-                )
-            )
-            panel.contentView = host
-            self.lookupPanel = panel
-        }
+        ensureLookupPanel(expanded: expanded)
 
         guard let panel = lookupPanel else { return }
         self.lastPanelExpanded = expanded

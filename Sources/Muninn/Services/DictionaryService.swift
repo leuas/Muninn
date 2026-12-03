@@ -26,6 +26,15 @@ final class DictionaryService {
         self.aiSession = URLSession(configuration: aiConfig)
     }
 
+    /// Pre-loads NLTagger lemmatizer and macOS Dictionary database on a background thread at launch.
+    func warmUp() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            _ = self.lemmatize("running")
+            _ = self.lookupSystemDictionary(word: "memory")
+        }
+    }
+
     private func getCached(_ key: String) -> LookupResult? {
         cacheLock.withLock { cache[key] }
     }
