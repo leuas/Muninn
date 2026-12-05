@@ -26,10 +26,11 @@ final class LookupPopupViewModel: ObservableObject {
 
     func performLookup(captured: CapturedContext, saveToCollection: Bool = false) {
         activeTask?.cancel()
+        let word = TextCaptureService.lookupText(captured.word)
         self.savedItemIDForCurrentLookup = nil
         self.saveWhenComplete = saveToCollection
-        self.queryText = captured.word
-        if captured.word.isEmpty {
+        self.queryText = word
+        if word.isEmpty {
             self.statusNote = "No word detected — type a word above or click Scan Screen."
         } else if saveToCollection {
             self.statusNote = "Brushed text — it will be saved to your collection once translated."
@@ -37,7 +38,7 @@ final class LookupPopupViewModel: ObservableObject {
             self.statusNote = captured.usedOCR ? "Captured via OCR" : nil
         }
 
-        guard !captured.word.isEmpty else {
+        guard !word.isEmpty else {
             self.result = nil
             self.isLoading = false
             self.isEnriching = false
@@ -47,12 +48,11 @@ final class LookupPopupViewModel: ObservableObject {
         }
 
         if let instant = DictionaryService.shared.instantOfflineLookup(
-            word: captured.word,
+            word: word,
             contextSentence: captured.contextSentence,
             sourceApp: captured.sourceApp,
             screenshotPNGData: captured.screenshotPNGData,
-            originalScreenshotPNGData: captured.originalScreenshotPNGData,
-            initialCropRect: captured.initialCropRect
+            screenshotParts: captured.screenshotParts
         ) {
             self.result = instant
             self.isLoading = false
@@ -63,17 +63,16 @@ final class LookupPopupViewModel: ObservableObject {
             self.isEnriching = false
         }
 
-        self.isSaved = WordStore.shared.contains(word: captured.word)
+        self.isSaved = WordStore.shared.contains(word: word)
         onLayoutChange?(true)
 
         activeTask = Task { @MainActor [weak self] in
             await DictionaryService.shared.lookupProgressive(
-                word: captured.word,
+                word: word,
                 contextSentence: captured.contextSentence,
                 sourceApp: captured.sourceApp,
                 screenshotPNGData: captured.screenshotPNGData,
-                originalScreenshotPNGData: captured.originalScreenshotPNGData,
-                initialCropRect: captured.initialCropRect
+                screenshotParts: captured.screenshotParts
             ) { updated, stillLoadingMore in
                 guard let self, !Task.isCancelled else { return }
                 self.handleProgressiveUpdate(updated, stillLoadingMore: stillLoadingMore)

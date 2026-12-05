@@ -6,7 +6,8 @@ import SwiftUI
 ///   drag across words with the mouse and let go to translate & save them.
 /// - `.brushShortcut`: from the brush shortcut (default ⌃⌥D). While its modifiers are held the overlay stays up;
 ///   holding its key puts the pen down and the brush follows the pointer, letting go lifts it. Strokes made in
-///   different places are combined, and releasing the modifiers translates & saves everything brushed.
+///   different places are combined, and releasing the modifiers adds what was brushed as a clip of the look-up
+///   session (see `BrushSession`).
 ///
 /// Fast OCR fills in word boxes right away; an accurate pass then replaces them. Whatever is finally looked up
 /// is read from the accurate pass, because fast OCR misspells words and drops punctuation.
@@ -220,9 +221,9 @@ final class ScreenOCROverlayViewModel: ObservableObject {
                     : "Brushing: \(preview)"
             }
             if preview.isEmpty {
-                return "Hold \(pen) and move over words to brush — release \(modeKeys) to finish"
+                return "Hold \(pen) and move over words to brush — release \(modeKeys) when done"
             }
-            return "Release \(modeKeys) to translate & save, or hold \(pen) to add more: \(preview)"
+            return "Release \(modeKeys) to add this to the card, or hold \(pen) to add more: \(preview)"
         case .scan:
             if !preview.isEmpty {
                 return "Release to translate & save: \(preview)"

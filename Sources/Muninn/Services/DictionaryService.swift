@@ -74,8 +74,7 @@ final class DictionaryService {
         contextSentence: String = "",
         sourceApp: String = "",
         screenshotPNGData: Data? = nil,
-        originalScreenshotPNGData: Data? = nil,
-        initialCropRect: NormalizedCropRect? = nil
+        screenshotParts: [CapturedScreenshotPart] = []
     ) -> LookupResult? {
         let cleaned = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
@@ -94,8 +93,7 @@ final class DictionaryService {
                 contextSentence: contextSentence.isEmpty ? cached.contextSentence : contextSentence,
                 sourceApp: sourceApp.isEmpty ? cached.sourceApp : sourceApp,
                 screenshotPNGData: screenshotPNGData ?? cached.screenshotPNGData,
-                originalScreenshotPNGData: originalScreenshotPNGData ?? cached.originalScreenshotPNGData,
-                initialCropRect: initialCropRect ?? cached.initialCropRect
+                screenshotParts: screenshotParts
             )
         }
 
@@ -127,8 +125,7 @@ final class DictionaryService {
             contextSentence: contextSentence,
             sourceApp: sourceApp,
             screenshotPNGData: screenshotPNGData,
-            originalScreenshotPNGData: originalScreenshotPNGData,
-            initialCropRect: initialCropRect
+            screenshotParts: screenshotParts
         )
     }
 
@@ -138,8 +135,7 @@ final class DictionaryService {
         contextSentence: String = "",
         sourceApp: String = "",
         screenshotPNGData: Data? = nil,
-        originalScreenshotPNGData: Data? = nil,
-        initialCropRect: NormalizedCropRect? = nil,
+        screenshotParts: [CapturedScreenshotPart] = [],
         settings: SettingsStore = .shared,
         onUpdate: @escaping @MainActor (LookupResult, Bool) -> Void
     ) async {
@@ -161,8 +157,7 @@ final class DictionaryService {
                 contextSentence: contextSentence.isEmpty ? cached.contextSentence : contextSentence,
                 sourceApp: sourceApp.isEmpty ? cached.sourceApp : sourceApp,
                 screenshotPNGData: screenshotPNGData ?? cached.screenshotPNGData,
-                originalScreenshotPNGData: originalScreenshotPNGData ?? cached.originalScreenshotPNGData,
-                initialCropRect: initialCropRect ?? cached.initialCropRect
+                screenshotParts: screenshotParts
             )
             await onUpdate(merged, false)
             return
@@ -196,7 +191,8 @@ final class DictionaryService {
                     sourceName: currentSource,
                     contextSentence: contextSentence,
                     sourceApp: sourceApp,
-                    screenshotPNGData: screenshotPNGData
+                    screenshotPNGData: screenshotPNGData,
+                    screenshotParts: screenshotParts
                 )
                 await onUpdate(offlineResult, shouldFetchAI)
             }
@@ -248,7 +244,8 @@ final class DictionaryService {
                 sourceName: currentSource,
                 contextSentence: contextSentence,
                 sourceApp: sourceApp,
-                screenshotPNGData: screenshotPNGData
+                screenshotPNGData: screenshotPNGData,
+                screenshotParts: screenshotParts
             )
             await onUpdate(partial, shouldFetchAI)
         }
@@ -292,8 +289,7 @@ final class DictionaryService {
             contextSentence: contextSentence,
             sourceApp: sourceApp,
             screenshotPNGData: screenshotPNGData,
-            originalScreenshotPNGData: originalScreenshotPNGData,
-            initialCropRect: initialCropRect
+            screenshotParts: screenshotParts
         )
 
         if currentAIError.isEmpty {
@@ -308,8 +304,7 @@ final class DictionaryService {
         contextSentence: String = "",
         sourceApp: String = "",
         screenshotPNGData: Data? = nil,
-        originalScreenshotPNGData: Data? = nil,
-        initialCropRect: NormalizedCropRect? = nil,
+        screenshotParts: [CapturedScreenshotPart] = [],
         settings: SettingsStore = .shared
     ) async -> LookupResult {
         var latest: LookupResult?
@@ -318,6 +313,7 @@ final class DictionaryService {
             contextSentence: contextSentence,
             sourceApp: sourceApp,
             screenshotPNGData: screenshotPNGData,
+            screenshotParts: screenshotParts,
             settings: settings
         ) { res, _ in
             latest = res
@@ -334,8 +330,7 @@ final class DictionaryService {
             contextSentence: contextSentence,
             sourceApp: sourceApp,
             screenshotPNGData: screenshotPNGData,
-            originalScreenshotPNGData: originalScreenshotPNGData,
-            initialCropRect: initialCropRect
+            screenshotParts: screenshotParts
         )
     }
 

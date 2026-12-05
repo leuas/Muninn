@@ -41,8 +41,8 @@ struct CapturedContext {
     let contextSentence: String
     let sourceApp: String
     let screenshotPNGData: Data?
-    let originalScreenshotPNGData: Data?
-    let initialCropRect: NormalizedCropRect?
+    /// The pictures `screenshotPNGData` was made from (wide original + crop), for re-cropping in the collection
+    let screenshotParts: [CapturedScreenshotPart]
     let cursorLocation: NSPoint
     let usedOCR: Bool
     /// Populated when no word is directly under the cursor so the user can click or drag across words on screen
@@ -55,8 +55,7 @@ struct CapturedContext {
         contextSentence: String,
         sourceApp: String,
         screenshotPNGData: Data?,
-        originalScreenshotPNGData: Data? = nil,
-        initialCropRect: NormalizedCropRect? = nil,
+        screenshotParts: [CapturedScreenshotPart] = [],
         cursorLocation: NSPoint,
         usedOCR: Bool,
         screenOCRWords: [RecognizedWordBox],
@@ -67,8 +66,7 @@ struct CapturedContext {
         self.contextSentence = contextSentence
         self.sourceApp = sourceApp
         self.screenshotPNGData = screenshotPNGData
-        self.originalScreenshotPNGData = originalScreenshotPNGData
-        self.initialCropRect = initialCropRect
+        self.screenshotParts = screenshotParts
         self.cursorLocation = cursorLocation
         self.usedOCR = usedOCR
         self.screenOCRWords = screenOCRWords
@@ -237,8 +235,7 @@ final class TextCaptureService {
                         contextSentence: fullContext,
                         sourceApp: frontApp,
                         screenshotPNGData: bundle?.croppedPNG,
-                        originalScreenshotPNGData: bundle?.originalPNG,
-                        initialCropRect: bundle?.cropRect,
+                        screenshotParts: bundle.map { [$0.part] } ?? [],
                         cursorLocation: cursor,
                         usedOCR: true,
                         screenOCRWords: stripWords,
@@ -510,6 +507,10 @@ final class TextCaptureService {
         let croppedPNG: Data
         let originalPNG: Data
         let cropRect: NormalizedCropRect
+
+        var part: CapturedScreenshotPart {
+            CapturedScreenshotPart(originalPNG: originalPNG, cropRect: cropRect)
+        }
     }
 
     /// Produces a wide ~1120x640 highlighted canvas (`originalPNG`) AND the smart tight cropped card image (`croppedPNG`)
@@ -588,14 +589,17 @@ final class TextCaptureService {
         guard !selectedBoxes.isEmpty else { return nil }
 
         let ordered = Self.readingOrder(selectedBoxes)
-        let phrase = Self.phraseText(for: ordered, in: allWords)
+        let runs = Self.runs(of: ordered, in: allWords)
+        let phrase = Self.phraseText(runs: runs)
         guard !phrase.isEmpty else { return nil }
+        // One highlight per run of adjacent words (plus the other half of a word split across lines)
         var highlights: [CGRect] = []
         var unionRect = ordered[0].screenRect
-        for b in ordered {
-            highlights.append(b.screenRect)
-            unionRect = unionRect.union(b.screenRect)
-            if let sec = b.secondaryRect {
+        for run in runs {
+            let runRect = run.map(\.screenRect).reduce(run[0].screenRect) { $0.union($1) }
+            highlights.append(runRect)
+            unionRect = unionRect.union(runRect)
+            for sec in run.compactMap(\.secondaryRect) {
                 highlights.append(sec)
                 unionRect = unionRect.union(sec)
             }
@@ -618,8 +622,7 @@ final class TextCaptureService {
             contextSentence: fullContext,
             sourceApp: sourceApp,
             screenshotPNGData: bundle?.croppedPNG,
-            originalScreenshotPNGData: bundle?.originalPNG,
-            initialCropRect: bundle?.cropRect,
+            screenshotParts: bundle.map { [$0.part] } ?? [],
             cursorLocation: anchorPoint,
             usedOCR: true,
             screenOCRWords: allWords,
@@ -635,13 +638,8 @@ final class TextCaptureService {
         }
     }
 
-    /// Rebuilds the selected text from the OCR line strings. Each run of adjacent picked words is copied from its line,
-    /// keeping the punctuation between them ("Well, it's fine" rather than "Well it's fine"); separate runs — other
-    /// lines, or separate strokes — are joined in reading order. Words hyphen-stitched across a line break are written
-    /// once, as their stitched form, even when only one half was picked.
-    static func phraseText(for ordered: [RecognizedWordBox], in allWords: [RecognizedWordBox]) -> String {
-        guard ordered.count > 1 else { return ordered.first?.word ?? "" }
-
+    /// Splits picked words (in reading order) into runs of words that are next to each other on the same line.
+    static func runs(of ordered: [RecognizedWordBox], in allWords: [RecognizedWordBox]) -> [[RecognizedWordBox]] {
         var position: [UUID: Int] = [:]
         for (index, box) in readingOrder(allWords).enumerated() {
             position[box.id] = index
@@ -652,18 +650,47 @@ final class TextCaptureService {
             return b == a + 1
         }
 
-        var groups: [[RecognizedWordBox]] = []
+        var runs: [[RecognizedWordBox]] = []
         for box in ordered {
-            if let last = groups.last?.last, isNext(box, after: last) {
-                groups[groups.count - 1].append(box)
+            if let last = runs.last?.last, isNext(box, after: last) {
+                runs[runs.count - 1].append(box)
             } else {
-                groups.append([box])
+                runs.append([box])
             }
+        }
+        return runs
+    }
+
+    static func phraseText(for ordered: [RecognizedWordBox], in allWords: [RecognizedWordBox]) -> String {
+        phraseText(runs: runs(of: ordered, in: allWords))
+    }
+
+    /// Punctuation that belongs to the word right before / after it, kept with a run of picked words.
+    private static let closingPunctuation = CharacterSet(charactersIn: ",.;:!?…)]}\"'”’»」』）。，！？")
+    private static let openingPunctuation = CharacterSet(charactersIn: "([{\"'“‘«「『（¿¡")
+    private static let danglingPunctuation = CharacterSet(charactersIn: ",;:，").union(.whitespacesAndNewlines)
+
+    /// The text to look up for a picked phrase. A trailing comma/semicolon/colon reads as a cut-off clause, so it is
+    /// dropped here — not in `phraseText`, where it still matters when clips from several frames are joined.
+    static func lookupText(_ phrase: String) -> String {
+        phrase.trimmingCharacters(in: danglingPunctuation)
+    }
+
+    /// Rebuilds the picked text from the OCR line strings. Each run of adjacent words is copied from its line with the
+    /// punctuation inside and around it ("Well, it's fine." rather than "Well it's fine"), and runs — other lines,
+    /// separate strokes — are joined in reading order, so a sentence brushed in pieces keeps its commas. Words
+    /// hyphen-stitched across a line break are written once, as their stitched form, even when only one half was picked.
+    static func phraseText(runs: [[RecognizedWordBox]]) -> String {
+        if runs.count == 1, runs[0].count == 1 { return runs[0][0].word }
+
+        func character(_ line: NSString, at index: Int) -> CharacterSet? {
+            guard index >= 0, index < line.length else { return nil }
+            return CharacterSet(charactersIn: line.substring(with: NSRange(location: index, length: 1)))
         }
 
         var segments: [String] = []
         var stitchedWordWritten: String?
-        for group in groups {
+        for group in runs {
             guard let first = group.first, let last = group.last else { continue }
             let line = first.sentence as NSString
             var start = first.rangeInLine.location
@@ -674,10 +701,14 @@ final class TextCaptureService {
             if first.secondaryRect != nil {
                 start = NSMaxRange(first.rangeInLine)
                 if stitchedWordWritten != first.word { head = first.word }
+            } else {
+                while let c = character(line, at: start - 1), c.isSubset(of: openingPunctuation) { start -= 1 }
             }
             if last.secondaryRect != nil, last.id != first.id {
                 end = last.rangeInLine.location
                 tail = last.word
+            } else if last.secondaryRect == nil {
+                while let c = character(line, at: end), c.isSubset(of: closingPunctuation) { end += 1 }
             }
             stitchedWordWritten = last.secondaryRect != nil ? last.word : nil
 

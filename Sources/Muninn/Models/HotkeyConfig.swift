@@ -54,6 +54,11 @@ struct HotkeyConfig: Codable, Equatable {
         displayTitle: "⌃⌥B"
     )
 
+    /// Keys a brush session takes over while it is open
+    static let sessionReturn = HotkeyConfig(keyCode: UInt32(kVK_Return), modifiers: 0, displayTitle: "↩")
+    static let sessionKeypadEnter = HotkeyConfig(keyCode: UInt32(kVK_ANSI_KeypadEnter), modifiers: 0, displayTitle: "⌤")
+    static let sessionEscape = HotkeyConfig(keyCode: UInt32(kVK_Escape), modifiers: 0, displayTitle: "Esc")
+
     /// Same keys, ignoring the display title.
     func hasSameKeys(as other: HotkeyConfig) -> Bool {
         keyCode == other.keyCode && modifiers == other.modifiers

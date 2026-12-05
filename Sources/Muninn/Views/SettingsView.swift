@@ -157,7 +157,7 @@ struct SettingsView: View {
 
                 let modeKeys = settings.brushHotkey.modifierSymbols
                 let pen = settings.brushHotkey.keySymbol
-                Text("Hold \(modeKeys), then hold \(pen) and move the pointer over words to brush them. Let go of \(pen) to pause and move somewhere else; hold \(pen) again to add more (e.g. the next line). Release \(modeKeys) to translate everything you brushed and save it to your collection as one entry. Record the shortcut by pressing the modifiers and the pen key together.")
+                Text("Hold \(modeKeys), then hold \(pen) and move the pointer over words to brush them. Let go of \(pen) to pause and move somewhere else; hold \(pen) again to add more (e.g. the next line). Releasing \(modeKeys) adds what you brushed to the current card and leaves the screen lightly dimmed — you can keep using the mouse and Space (e.g. to play the next subtitle) and brush again. Press Return to translate everything and save it as one card, with the screenshots stacked; Esc discards. Record the shortcut by pressing the modifiers and the pen key together.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

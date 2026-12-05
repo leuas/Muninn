@@ -9,6 +9,10 @@ final class GlobalHotkeyManager {
         case lookup = 1
         /// The brush's pen key (the key part of the brush shortcut)
         case brushPen = 2
+        /// Return / keypad Enter / Esc, taken only while a brush session is open
+        case sessionSave = 3
+        case sessionSaveKeypad = 4
+        case sessionCancel = 5
     }
 
     private struct Registration {

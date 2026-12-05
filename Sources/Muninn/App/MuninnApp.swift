@@ -23,6 +23,12 @@ final class ScreenOverlayPanel: NSPanel {
     override var canBecomeMain: Bool { true }
 }
 
+/// The look-up mode tray: its buttons work, but it never takes keyboard focus from the app being read.
+final class SessionTrayPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
@@ -171,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     //
     // The first press of the full shortcut freezes the screen and shows the brush. While the modifiers stay held,
     // the key works as a pen: down paints along the pointer, up pauses so you can move elsewhere and add another
-    // stroke. Releasing the modifiers ends brush mode and translates & saves everything brushed as one entry.
+    // stroke. Releasing the modifiers turns the brushed words into a clip of the current look-up session (below).
     // Brush mode starts on the key rather than on the bare modifiers, which other apps use for their own shortcuts.
 
     private var brushPenIsDown = false
@@ -188,7 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let vm = overlayViewModel, vm.mode == .brushShortcut {
             vm.setPen(down: true)
         } else if brushCaptureTask == nil {
-            startBrushSession()
+            startBrush()
         }
     }
 
@@ -199,18 +205,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func startBrushSession() {
+    private func startBrush() {
         activeCaptureTask?.cancel()
         hideLookupPanel()
         hideOCROverlay()
+        // Keep the look-up mode dimming and tray out of the frozen frame
+        hideSessionChrome()
 
         brushCaptureTask = Task { @MainActor [weak self] in
-            // Freeze the screen before anything of ours is drawn on it
             let shot = await TextCaptureService.shared.captureFullScreen()
             guard let self else { return }
             self.brushCaptureTask = nil
             // No Screen Recording permission, or brush mode was already let go
-            guard let shot, self.brushModeHeld else { return }
+            guard let shot, self.brushModeHeld else {
+                self.showSessionChrome()
+                return
+            }
 
             let vm = ScreenOCROverlayViewModel(
                 mode: .brushShortcut,
@@ -239,7 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if self.brushModeHeld {
                     vm.trackPointer(atScreenPoint: NSEvent.mouseLocation)
                 } else {
-                    self.finishBrushSession(vm)
+                    self.finishBrush(vm)
                 }
             }
         }
@@ -252,14 +262,163 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         brushTracker = nil
     }
 
-    private func finishBrushSession(_ vm: ScreenOCROverlayViewModel) {
+    /// The modifiers were released: read the brushed words (waiting for accurate OCR) and add them as a clip.
+    private func finishBrush(_ vm: ScreenOCROverlayViewModel) {
         stopBrushTracking()
         vm.setPen(down: false)
-        if vm.hasStrokes {
-            commitOverlay(vm, clickAt: nil)
-        } else {
+        guard vm.hasStrokes else {
             hideOCROverlay()
+            showSessionChrome()
+            return
         }
+
+        vm.isCommitting = true
+        Task { @MainActor [weak self] in
+            let picked = await vm.finalSelection(clickAt: nil)
+            guard let self, self.overlayViewModel === vm else { return } // cancelled meanwhile
+            self.hideOCROverlay()
+            if let clip = TextCaptureService.shared.captureSelectionFromOverlay(
+                selectedBoxes: picked,
+                allWords: vm.words,
+                fullImage: vm.image,
+                screenFrame: vm.screenFrame,
+                sourceApp: vm.sourceApp,
+                includeScreenshot: SettingsStore.shared.captureScreenshotOnLookup
+            ) {
+                self.addClip(clip)
+            }
+            self.showSessionChrome()
+        }
+    }
+
+    // MARK: - Look-up session: several brushes, one card
+    //
+    // After a brush the screen stays lightly dimmed (click-through, never focused, so a video player keeps the mouse
+    // and Space) and a tray lists the clips. Brushing again adds clips — e.g. the rest of a sentence from the next
+    // subtitle frame. Enter translates every clip as one phrase and saves one card with the pictures stacked;
+    // Esc discards. Enter and Esc are taken system-wide only while the session is open.
+
+    private var brushSession: BrushSession?
+    private var sessionDimPanel: NSPanel?
+    private var sessionTrayPanel: NSPanel?
+
+    private func addClip(_ captured: CapturedContext) {
+        if brushSession == nil {
+            brushSession = BrushSession(screenFrame: captured.screenFrame)
+            registerSessionKeys()
+        }
+        brushSession?.add(captured)
+    }
+
+    private func removeClip(_ id: BrushSession.Clip.ID) {
+        brushSession?.remove(id)
+        if brushSession?.isEmpty == true {
+            endSession()
+        } else {
+            layoutSessionTray()
+        }
+    }
+
+    private func saveSession() {
+        guard overlayViewModel == nil, let session = brushSession,
+              let captured = session.capturedContext(includeScreenshot: SettingsStore.shared.captureScreenshotOnLookup)
+        else { return }
+        endSession()
+        popupViewModel.performLookup(captured: captured, saveToCollection: true)
+        showLookupPanel(near: captured.cursorLocation, expanded: true)
+    }
+
+    private func endSession() {
+        for slot in [GlobalHotkeyManager.Slot.sessionSave, .sessionSaveKeypad, .sessionCancel] {
+            hotkeyManager.unregister(slot)
+        }
+        sessionDimPanel?.orderOut(nil)
+        sessionTrayPanel?.orderOut(nil)
+        sessionDimPanel = nil
+        sessionTrayPanel = nil
+        brushSession = nil
+    }
+
+    /// Esc: closes the brush in progress if there is one (the session stays), otherwise discards the session.
+    private func escapePressed() {
+        if overlayViewModel != nil {
+            hideOCROverlay()
+            showSessionChrome()
+        } else {
+            endSession()
+        }
+    }
+
+    private func registerSessionKeys() {
+        let save: () -> Void = { [weak self] in self?.saveSession() }
+        hotkeyManager.register(.sessionSave, config: .sessionReturn, onPress: save)
+        hotkeyManager.register(.sessionSaveKeypad, config: .sessionKeypadEnter, onPress: save)
+        hotkeyManager.register(.sessionCancel, config: .sessionEscape, onPress: { [weak self] in self?.escapePressed() })
+    }
+
+    private func hideSessionChrome() {
+        sessionDimPanel?.orderOut(nil)
+        sessionTrayPanel?.orderOut(nil)
+    }
+
+    private func showSessionChrome() {
+        guard let session = brushSession, !session.isEmpty else { return }
+
+        if sessionDimPanel == nil {
+            let dim = NSPanel(
+                contentRect: session.screenFrame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            dim.backgroundColor = NSColor.black.withAlphaComponent(0.22)
+            dim.isOpaque = false
+            dim.hasShadow = false
+            dim.ignoresMouseEvents = true
+            // Above normal app windows, below Muninn's popup and tray
+            dim.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1)
+            dim.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            sessionDimPanel = dim
+        }
+
+        if sessionTrayPanel == nil {
+            let tray = SessionTrayPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 520, height: 120),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            tray.backgroundColor = .clear
+            tray.isOpaque = false
+            tray.hasShadow = true
+            tray.level = .floating
+            tray.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            tray.contentView = ScreenOverlayHostingView(
+                rootView: BrushSessionTrayView(
+                    session: session,
+                    onRemoveClip: { [weak self] id in self?.removeClip(id) },
+                    onSave: { [weak self] in self?.saveSession() },
+                    onDiscard: { [weak self] in self?.endSession() }
+                )
+            )
+            sessionTrayPanel = tray
+        }
+
+        sessionDimPanel?.setFrame(session.screenFrame, display: false)
+        sessionDimPanel?.orderFrontRegardless()
+        layoutSessionTray()
+        sessionTrayPanel?.orderFrontRegardless()
+    }
+
+    /// Sizes the tray to its content and centers it at the top of the session's screen.
+    private func layoutSessionTray() {
+        guard let tray = sessionTrayPanel, let content = tray.contentView, let session = brushSession else { return }
+        content.layoutSubtreeIfNeeded()
+        let size = content.fittingSize
+        let screen = NSScreen.screens.first { $0.frame == session.screenFrame }
+        let visible = screen?.visibleFrame ?? session.screenFrame
+        let origin = NSPoint(x: visible.midX - size.width / 2, y: visible.maxY - size.height - 12)
+        tray.setFrame(NSRect(origin: origin, size: size), display: true)
     }
 
     private func handleGlobalShortcutTriggered() {
@@ -354,7 +513,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.commitOverlay(vm, clickAt: nil)
                 },
                 onCancel: { [weak self] in
-                    self?.hideOCROverlay()
+                    self?.escapePressed()
                 }
             )
         )
@@ -409,7 +568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         overlayKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.keyCode == UInt16(kVK_Escape) else { return event }
-            self?.hideOCROverlay()
+            self?.escapePressed()
             return nil
         }
     }

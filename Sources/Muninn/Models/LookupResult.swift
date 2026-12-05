@@ -8,6 +8,12 @@ struct WordMeaning: Identifiable, Equatable {
     let synonyms: [String]
 }
 
+/// One captured picture before it is saved: the wide original, and the region the card shows from it.
+struct CapturedScreenshotPart: Equatable {
+    let originalPNG: Data
+    let cropRect: NormalizedCropRect
+}
+
 struct LookupResult: Equatable {
     let queryWord: String
     let lemma: String
@@ -19,9 +25,10 @@ struct LookupResult: Equatable {
     let sourceName: String
     let contextSentence: String
     let sourceApp: String
+    /// The finished card image (every part combined)
     let screenshotPNGData: Data?
-    let originalScreenshotPNGData: Data?
-    let initialCropRect: NormalizedCropRect?
+    /// The pictures `screenshotPNGData` was made from, kept so the card can be re-cropped later
+    let screenshotParts: [CapturedScreenshotPart]
 
     init(
         queryWord: String,
@@ -35,8 +42,7 @@ struct LookupResult: Equatable {
         contextSentence: String,
         sourceApp: String,
         screenshotPNGData: Data?,
-        originalScreenshotPNGData: Data? = nil,
-        initialCropRect: NormalizedCropRect? = nil
+        screenshotParts: [CapturedScreenshotPart] = []
     ) {
         self.queryWord = queryWord
         self.lemma = lemma
@@ -49,8 +55,7 @@ struct LookupResult: Equatable {
         self.contextSentence = contextSentence
         self.sourceApp = sourceApp
         self.screenshotPNGData = screenshotPNGData
-        self.originalScreenshotPNGData = originalScreenshotPNGData
-        self.initialCropRect = initialCropRect
+        self.screenshotParts = screenshotParts
     }
 
     var primaryPartOfSpeech: String {
@@ -83,7 +88,7 @@ struct LookupResult: Equatable {
         return meanings.flatMap { $0.examples }.first ?? ""
     }
 
-    func toSavedWord(screenshotFilename: String? = nil, originalScreenshotFilename: String? = nil) -> SavedWord {
+    func toSavedWord(screenshotFilename: String?, parts: [ScreenshotPart]) -> SavedWord {
         SavedWord(
             word: queryWord,
             lemma: lemma,
@@ -96,8 +101,8 @@ struct LookupResult: Equatable {
             tags: defaultTags,
             sourceApp: sourceApp,
             screenshotFilename: screenshotFilename,
-            originalScreenshotFilename: originalScreenshotFilename,
-            screenshotCropRect: initialCropRect,
+            screenshotParts: parts.isEmpty ? nil : parts,
+            screenshotLayout: parts.count > 1 ? .stacked : nil,
             createdAt: Date(),
             exportedToAnki: false
         )
