@@ -8,10 +8,12 @@ struct WordMeaning: Identifiable, Equatable {
     let synonyms: [String]
 }
 
-/// One captured picture before it is saved: the wide original, and the region the card shows from it.
+/// One captured picture before it is saved: the wide original (unmarked), the region the card shows from it, and
+/// where the brushed words are.
 struct CapturedScreenshotPart: Equatable {
     let originalPNG: Data
     let cropRect: NormalizedCropRect
+    let highlights: [NormalizedCropRect]
 }
 
 struct LookupResult: Equatable {

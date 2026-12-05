@@ -47,10 +47,27 @@ struct NormalizedCropRect: Codable, Equatable, Hashable {
     }
 }
 
-/// One picture in a card's screenshot: the wide original capture, and the region of it that is shown.
+/// One picture in a card's screenshot: the wide original capture, the region of it that is shown, and where the
+/// brushed words are (drawn as a marker when the card image is rendered, so the original stays clean).
 struct ScreenshotPart: Codable, Equatable, Hashable {
     var originalFilename: String
     var cropRect: NormalizedCropRect
+    /// Highlighted areas, normalized to the original like `cropRect`. Cards captured before highlights were stored
+    /// separately have none here — their highlight is part of the original image.
+    var highlights: [NormalizedCropRect]
+
+    init(originalFilename: String, cropRect: NormalizedCropRect, highlights: [NormalizedCropRect] = []) {
+        self.originalFilename = originalFilename
+        self.cropRect = cropRect
+        self.highlights = highlights
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        originalFilename = try container.decode(String.self, forKey: .originalFilename)
+        cropRect = try container.decode(NormalizedCropRect.self, forKey: .cropRect)
+        highlights = try container.decodeIfPresent([NormalizedCropRect].self, forKey: .highlights) ?? []
+    }
 }
 
 /// How a card with several pictures combines them into its one Anki image.

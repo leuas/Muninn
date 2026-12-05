@@ -13,6 +13,7 @@ final class ScreenshotEditorViewModel: ObservableObject {
         let image: CGImage
         let nsImage: NSImage
         let initialCrop: NormalizedCropRect
+        let highlights: [NormalizedCropRect]
         var crop: NormalizedCropRect
 
         /// Width / height of the shown region, in pixels
@@ -41,6 +42,7 @@ final class ScreenshotEditorViewModel: ObservableObject {
                 image: image,
                 nsImage: nsImage,
                 initialCrop: part.cropRect,
+                highlights: part.highlights,
                 crop: part.cropRect
             )
         }
@@ -148,10 +150,13 @@ final class ScreenshotEditorViewModel: ObservableObject {
     /// The pictures to save, and the card image rendered from them.
     func render() -> (parts: [ScreenshotPart], png: Data)? {
         guard let png = ScreenshotCompositor.renderPNG(
-            parts: parts.map { ($0.image, $0.crop) },
+            parts.map { ScreenshotCompositor.Piece(image: $0.image, cropRect: $0.crop, highlights: $0.highlights) },
             layout: layout
         ) else { return nil }
-        return (parts.map { ScreenshotPart(originalFilename: $0.originalFilename, cropRect: $0.crop) }, png)
+        let saved = parts.map {
+            ScreenshotPart(originalFilename: $0.originalFilename, cropRect: $0.crop, highlights: $0.highlights)
+        }
+        return (saved, png)
     }
 }
 
@@ -259,6 +264,14 @@ struct ScreenshotEditorSheet: View {
                 .interpolation(.high)
                 .frame(width: fullWidth, height: fullHeight)
                 .offset(x: -CGFloat(part.crop.left) * fullWidth, y: -CGFloat(part.crop.top) * fullHeight)
+            // The marker, placed exactly as ScreenshotCompositor draws it in the saved image
+            ForEach(Array(part.highlights.enumerated()), id: \.offset) { _, highlight in
+                let rect = ScreenshotCompositor.markerRect(highlight, of: part.crop, in: CGRect(origin: .zero, size: size))
+                RoundedRectangle(cornerRadius: min(rect.height * 0.2, 6))
+                    .fill(Color(cgColor: ScreenshotCompositor.markerColor))
+                    .frame(width: rect.width, height: rect.height)
+                    .offset(x: rect.minX, y: rect.minY)
+            }
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
         .clipped()

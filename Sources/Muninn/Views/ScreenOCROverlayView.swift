@@ -66,6 +66,11 @@ final class ScreenOCROverlayViewModel: ObservableObject {
                 guard !Task.isCancelled else { return }
                 if !fast.isEmpty { self?.replaceWords(fast) }
             }
+            // Without accurate OCR (broken on this system) a second pass would only repeat the fast one
+            guard TextCaptureService.shared.isAccurateOCRAvailable else {
+                self?.isReadingText = false
+                return
+            }
             let accurate = await TextCaptureService.shared.recognizeScreenWords(in: image, screenFrame: frame, accurate: true)
             guard let self, !Task.isCancelled else { return }
             self.isReadingText = false

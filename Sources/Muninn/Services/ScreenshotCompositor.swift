@@ -4,10 +4,20 @@ import ImageIO
 /// Turns a card's pictures into the single image Anki gets. The collection editor lays out its preview with the
 /// same `layoutFrames`, so the saved image matches what was on screen.
 enum ScreenshotCompositor {
+    /// One picture to place: an original image, the region of it to show, and the areas to mark.
+    struct Piece {
+        let image: CGImage
+        let cropRect: NormalizedCropRect
+        var highlights: [NormalizedCropRect] = []
+    }
+
     /// Longest edge of a finished card image, in pixels; keeps Anki media small.
     static let maxOutputEdge: CGFloat = 1600
     /// Space between pictures, as a fraction of their shared width (stacked) or height (side by side).
     static let gapFraction: CGFloat = 0.015
+    /// The marker drawn behind brushed words: a translucent highlighter band, no outline, so the text stays easy to
+    /// read on light and dark pages alike.
+    static let markerColor = CGColor(red: 1.0, green: 0.84, blue: 0.1, alpha: 0.34)
 
     /// Where each picture goes when they share `commonLength` (width when stacked, height side by side).
     /// `aspects` are width / height. Frames use a top-left origin.
@@ -54,10 +64,12 @@ enum ScreenshotCompositor {
         return image.cropping(to: pixels)
     }
 
-    /// Crops every picture and lays them out at the resolution of the sharpest one (capped at `maxOutputEdge`).
-    static func render(parts: [(image: CGImage, cropRect: NormalizedCropRect)], layout: ScreenshotLayout) -> CGImage? {
-        let pieces = parts.compactMap { crop($0.image, to: $0.cropRect) }
-        guard !pieces.isEmpty else { return nil }
+    /// Crops every picture, marks its highlights, and lays them out at the resolution of the sharpest one (capped at
+    /// `maxOutputEdge`).
+    static func render(_ parts: [Piece], layout: ScreenshotLayout) -> CGImage? {
+        let cropped = parts.compactMap { part in crop(part.image, to: part.cropRect).map { (part, $0) } }
+        guard !cropped.isEmpty else { return nil }
+        let pieces = cropped.map(\.1)
 
         let aspects = pieces.map { CGFloat($0.width) / CGFloat(max($0.height, 1)) }
         var commonLength = layout == .stacked
@@ -86,16 +98,57 @@ enum ScreenshotCompositor {
             return nil
         }
         context.interpolationQuality = .high
-        for (piece, frame) in zip(pieces, frames) {
+        for ((part, piece), frame) in zip(cropped, frames) {
             // CGContext's origin is bottom-left
             let flipped = CGRect(x: frame.minX, y: size.height - frame.maxY, width: frame.width, height: frame.height)
             context.draw(piece, in: flipped)
+            drawMarkers(part.highlights, of: part.cropRect, in: flipped, context: context)
         }
         return context.makeImage()
     }
 
-    static func renderPNG(parts: [(image: CGImage, cropRect: NormalizedCropRect)], layout: ScreenshotLayout) -> Data? {
-        render(parts: parts, layout: layout).flatMap(pngData)
+    /// Where `highlight` (normalized to the original) lands inside a picture showing `cropRect` at `frame`, using a
+    /// top-left origin like the frames from `layoutFrames`.
+    static func markerRect(_ highlight: NormalizedCropRect, of cropRect: NormalizedCropRect, in frame: CGRect) -> CGRect {
+        let scaleX = frame.width / CGFloat(max(cropRect.width, 0.0001))
+        let scaleY = frame.height / CGFloat(max(cropRect.height, 0.0001))
+        return CGRect(
+            x: frame.minX + CGFloat(highlight.left - cropRect.left) * scaleX,
+            y: frame.minY + CGFloat(highlight.top - cropRect.top) * scaleY,
+            width: CGFloat(highlight.width) * scaleX,
+            height: CGFloat(highlight.height) * scaleY
+        )
+    }
+
+    /// `frame` here is in CGContext's bottom-left coordinates.
+    private static func drawMarkers(
+        _ highlights: [NormalizedCropRect],
+        of cropRect: NormalizedCropRect,
+        in frame: CGRect,
+        context: CGContext
+    ) {
+        guard !highlights.isEmpty else { return }
+        context.saveGState()
+        context.clip(to: frame)
+        context.setFillColor(markerColor)
+        for highlight in highlights {
+            let topLeft = markerRect(highlight, of: cropRect, in: CGRect(origin: .zero, size: frame.size))
+            let rect = CGRect(
+                x: frame.minX + topLeft.minX,
+                y: frame.maxY - topLeft.maxY,
+                width: topLeft.width,
+                height: topLeft.height
+            )
+            let radius = min(rect.height * 0.2, 6)
+            context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+        }
+        // One fill for all bands, so where two overlap they don't come out darker
+        context.fillPath()
+        context.restoreGState()
+    }
+
+    static func renderPNG(_ parts: [Piece], layout: ScreenshotLayout) -> Data? {
+        render(parts, layout: layout).flatMap(pngData)
     }
 
     static func pngData(_ image: CGImage) -> Data? {

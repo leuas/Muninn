@@ -47,7 +47,7 @@ final class WordStore: ObservableObject {
     func add(from lookup: LookupResult) -> SavedWord {
         let parts = lookup.screenshotParts.compactMap { captured in
             writeImage(captured.originalPNG, prefix: "orig").map {
-                ScreenshotPart(originalFilename: $0, cropRect: captured.cropRect)
+                ScreenshotPart(originalFilename: $0, cropRect: captured.cropRect, highlights: captured.highlights)
             }
         }
         let shot = lookup.screenshotPNGData.flatMap { writeImage($0, prefix: "shot") }

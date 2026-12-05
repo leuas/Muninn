@@ -75,12 +75,33 @@ struct CapturedContext {
     }
 }
 
-final class TextCaptureService {
+/// Safe to use from any thread: its only mutable state (the display cache and the accurate-OCR flag) is behind locks.
+final class TextCaptureService: @unchecked Sendable {
     static let shared = TextCaptureService()
 
     private let displayCacheLock = NSLock()
     private var cachedDisplays: [CGDirectDisplayID: SCDisplay] = [:]
     private var cachedOwnApp: SCRunningApplication?
+
+    /// Accurate OCR reads words and punctuation noticeably better than fast OCR, but on some macOS versions it fails
+    /// on every request. After the first failure Muninn uses fast OCR for the rest of the launch, instead of paying
+    /// for a failed attempt before every lookup; the next launch tries again.
+    private let accurateOCRLock = NSLock()
+    private var accurateOCRFailed = false
+
+    var isAccurateOCRAvailable: Bool {
+        accurateOCRLock.withLock { !accurateOCRFailed }
+    }
+
+    private func markAccurateOCRFailed(_ error: Error) {
+        let firstFailure = accurateOCRLock.withLock { () -> Bool in
+            defer { accurateOCRFailed = true }
+            return !accurateOCRFailed
+        }
+        if firstFailure {
+            NSLog("Muninn: accurate OCR failed (%@); using fast OCR until next launch", error.localizedDescription)
+        }
+    }
 
     private init() {
         NotificationCenter.default.addObserver(
@@ -93,11 +114,12 @@ final class TextCaptureService {
     }
 
     /// Prepares Apple Vision's accurate text recognizer in the background at launch, so the first lookup doesn't
-    /// pay for it. It needs an image with real text: on a blank image recognition stops early. On some macOS versions
+    /// pay for it — and finds out early if accurate OCR is broken on this system, so the first lookup goes straight
+    /// to fast OCR. It needs an image with real text: on a blank image recognition stops early. On some macOS versions
     /// that preparation takes up to a minute and holds up every other Vision text request meanwhile, so it is better
     /// done now than on the first ⌘D.
     func warmUpOCR() {
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [self] in
             let width = 480, height = 64
             guard let ctx = CGContext(
                 data: nil,
@@ -122,8 +144,11 @@ final class TextCaptureService {
             let req = VNRecognizeTextRequest()
             req.recognitionLevel = .accurate
             req.usesLanguageCorrection = true
-            let handler = VNImageRequestHandler(cgImage: sample, options: [:])
-            try? handler.perform([req])
+            do {
+                try VNImageRequestHandler(cgImage: sample, options: [:]).perform([req])
+            } catch {
+                markAccurateOCRFailed(error)
+            }
         }
     }
 
@@ -337,53 +362,8 @@ final class TextCaptureService {
         )
     }
 
-    /// Crops a generous 960x480 context screenshot from fullImage and draws a crisp highlight box around highlightRect.
-    func cropPNG(
-        from fullImage: CGImage,
-        screenFrame: CGRect,
-        around cocoaPoint: NSPoint,
-        highlightRect: CGRect? = nil,
-        secondaryHighlightRect: CGRect? = nil,
-        width: CGFloat = 960,
-        height: CGFloat = 480
-    ) -> Data? {
-        let cropWPoints = min(width, screenFrame.width)
-        let cropHPoints = min(height, screenFrame.height)
-        let cropCocoaRect = CGRect(
-            x: max(screenFrame.minX, min(screenFrame.maxX - cropWPoints, cocoaPoint.x - cropWPoints / 2.0)),
-            y: max(screenFrame.minY, min(screenFrame.maxY - cropHPoints, cocoaPoint.y - cropHPoints / 2.0)),
-            width: cropWPoints,
-            height: cropHPoints
-        )
-
-        return cropRectPNG(
-            from: fullImage,
-            screenFrame: screenFrame,
-            cropCocoaRect: cropCocoaRect,
-            highlightRect: highlightRect,
-            secondaryHighlightRect: secondaryHighlightRect
-        )
-    }
-
-    func cropRectPNG(
-        from fullImage: CGImage,
-        screenFrame: CGRect,
-        cropCocoaRect: CGRect,
-        highlightRect: CGRect? = nil,
-        secondaryHighlightRect: CGRect? = nil
-    ) -> Data? {
-        var rects: [CGRect] = []
-        if let h = highlightRect { rects.append(h) }
-        if let s = secondaryHighlightRect { rects.append(s) }
-        return cropRectPNG(from: fullImage, screenFrame: screenFrame, cropCocoaRect: cropCocoaRect, highlightRects: rects)
-    }
-
-    func cropRectPNG(
-        from fullImage: CGImage,
-        screenFrame: CGRect,
-        cropCocoaRect: CGRect,
-        highlightRects: [CGRect]
-    ) -> Data? {
+    /// The part of `fullImage` (which shows `screenFrame`) covering `cropCocoaRect`, both in AppKit screen points.
+    private func cropImage(_ fullImage: CGImage, screenFrame: CGRect, to cropCocoaRect: CGRect) -> CGImage? {
         let scaleX = CGFloat(fullImage.width) / max(screenFrame.width, 1)
         let scaleY = CGFloat(fullImage.height) / max(screenFrame.height, 1)
 
@@ -398,9 +378,7 @@ final class TextCaptureService {
             width: min(pxW, CGFloat(fullImage.width) - max(0, pxX)),
             height: min(pxH, CGFloat(fullImage.height) - max(0, pxY))
         )
-
-        guard let cropped = fullImage.cropping(to: pixelCropRect) else { return nil }
-        return encodeHighlightedPNG(image: cropped, imageFrame: cropCocoaRect, highlightRects: highlightRects)
+        return fullImage.cropping(to: pixelCropRect)
     }
 
     /// Returns the horizontal column bounds (minX...maxX) of the paragraph containing `target`, filtering out sidebars.
@@ -513,17 +491,24 @@ final class TextCaptureService {
     }
 
     struct ScreenshotBundle {
+        /// The card image: the crop of the original with the brushed words marked
         let croppedPNG: Data
+        /// The wide original, unmarked
         let originalPNG: Data
         let cropRect: NormalizedCropRect
+        let highlights: [NormalizedCropRect]
 
         var part: CapturedScreenshotPart {
-            CapturedScreenshotPart(originalPNG: originalPNG, cropRect: cropRect)
+            CapturedScreenshotPart(originalPNG: originalPNG, cropRect: cropRect, highlights: highlights)
         }
     }
 
-    /// Produces a wide ~1120x640 highlighted canvas (`originalPNG`) AND the smart tight cropped card image (`croppedPNG`)
-    /// along with its normalized `cropRect` inside the wide canvas so the Crop editor starts zoomed-in and can zoom out freely.
+    /// Room the marker leaves around the words, in screen points
+    private static let markerPadding = CGSize(width: 3, height: 2)
+
+    /// Cuts a wide (~1080x560 pt) original around the picked words, unmarked, so the card can be re-cropped or zoomed
+    /// out later; picks a tight crop of it around the paragraph or phrase; and records where the words are so the
+    /// marker is drawn when the card image is rendered (here, and again after editing).
     func buildScreenshotBundle(
         from fullImage: CGImage,
         imageFrame: CGRect,
@@ -545,7 +530,7 @@ final class TextCaptureService {
             tightRect = tightRect.union(expandedTarget).intersection(imageFrame)
         }
 
-        // 2. Wide non-destructive canvas (~1120x640) centered on tightRect for future zoom-out / re-cropping
+        // 2. Wide canvas centered on tightRect for later zoom-out / re-cropping
         let wideW = min(max(tightRect.width + 360, 1080), imageFrame.width)
         let wideH = min(max(tightRect.height + 280, 560), imageFrame.height)
         let wideX = max(imageFrame.minX, min(imageFrame.maxX - wideW, tightRect.midX - wideW / 2.0))
@@ -554,36 +539,37 @@ final class TextCaptureService {
 
         // Ensure tightRect stays inside wideRect
         let clampedTight = tightRect.intersection(wideRect)
-        guard !clampedTight.isNull, clampedTight.width > 8, clampedTight.height > 8 else { return nil }
-
-        guard let origPNG = cropRectPNG(
-            from: fullImage,
-            screenFrame: imageFrame,
-            cropCocoaRect: wideRect,
-            highlightRects: highlightRects
-        ),
-        let croppedPNG = cropRectPNG(
-            from: fullImage,
-            screenFrame: imageFrame,
-            cropCocoaRect: clampedTight,
-            highlightRects: highlightRects
-        ) else {
+        guard !clampedTight.isNull, clampedTight.width > 8, clampedTight.height > 8,
+              let wideImage = cropImage(fullImage, screenFrame: imageFrame, to: wideRect),
+              let originalPNG = encodePNG(wideImage) else {
             return nil
         }
 
-        // Compute normalized top-left origin crop rect inside wideRect (matches CGImage / SwiftUI top-left coordinates)
-        let normLeft = Double((clampedTight.minX - wideRect.minX) / max(wideRect.width, 1))
-        let normRight = Double((clampedTight.maxX - wideRect.minX) / max(wideRect.width, 1))
-        let normTop = Double((wideRect.maxY - clampedTight.maxY) / max(wideRect.height, 1))
-        let normBottom = Double((wideRect.maxY - clampedTight.minY) / max(wideRect.height, 1))
-
+        let crop = Self.normalize(clampedTight, in: wideRect)
         let cropRect = NormalizedCropRect(
-            left: max(0.0, min(0.95, normLeft)),
-            right: max(0.05, min(1.0, normRight)),
-            top: max(0.0, min(0.95, normTop)),
-            bottom: max(0.05, min(1.0, normBottom))
+            left: max(0.0, min(0.95, crop.left)),
+            right: max(0.05, min(1.0, crop.right)),
+            top: max(0.0, min(0.95, crop.top)),
+            bottom: max(0.05, min(1.0, crop.bottom))
         )
-        return ScreenshotBundle(croppedPNG: croppedPNG, originalPNG: origPNG, cropRect: cropRect)
+        let pad = Self.markerPadding
+        let highlights = highlightRects.map { Self.normalize($0.insetBy(dx: -pad.width, dy: -pad.height), in: wideRect) }
+
+        guard let croppedPNG = ScreenshotCompositor.renderPNG(
+            [ScreenshotCompositor.Piece(image: wideImage, cropRect: cropRect, highlights: highlights)],
+            layout: .stacked
+        ) else { return nil }
+        return ScreenshotBundle(croppedPNG: croppedPNG, originalPNG: originalPNG, cropRect: cropRect, highlights: highlights)
+    }
+
+    /// `rect` (AppKit screen points) as a fraction of `container`, measured from its top-left corner like images are.
+    private static func normalize(_ rect: CGRect, in container: CGRect) -> NormalizedCropRect {
+        NormalizedCropRect(
+            left: Double((rect.minX - container.minX) / max(container.width, 1)),
+            right: Double((rect.maxX - container.minX) / max(container.width, 1)),
+            top: Double((container.maxY - rect.maxY) / max(container.height, 1)),
+            bottom: Double((container.maxY - rect.minY) / max(container.height, 1))
+        )
     }
 
     /// Builds a CapturedContext from one or more words picked on the screen overlay (a click or a brush stroke).
@@ -736,67 +722,6 @@ final class TextCaptureService {
             .joined(separator: " ")
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    // MARK: - Highlighted Screenshot Rendering
-
-    private func encodeHighlightedPNG(image: CGImage, imageFrame: CGRect, highlightRects: [CGRect]) -> Data? {
-        guard !highlightRects.isEmpty else {
-            return encodePNG(image)
-        }
-
-        let w = image.width
-        let h = image.height
-        guard let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(
-                data: nil,
-                width: w,
-                height: h,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else {
-            return encodePNG(image)
-        }
-
-        // Draw original screenshot
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-
-        // Map AppKit bottom-left highlight rects into CGContext bottom-left pixel coordinates
-        let scaleX = CGFloat(w) / max(imageFrame.width, 1)
-        let scaleY = CGFloat(h) / max(imageFrame.height, 1)
-        let padX = 5.0 * scaleX
-        let padY = 3.0 * scaleY
-
-        let rectsToDraw = highlightRects
-
-        for targetRect in rectsToDraw {
-            let boxRect = CGRect(
-                x: (targetRect.minX - imageFrame.minX) * scaleX - padX,
-                y: (targetRect.minY - imageFrame.minY) * scaleY - padY,
-                width: targetRect.width * scaleX + padX * 2.0,
-                height: targetRect.height * scaleY + padY * 2.0
-            )
-
-            let radius = min(6.0 * scaleX, boxRect.height / 3.0)
-            let path = CGPath(roundedRect: boxRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-
-            // Translucent warm yellow highlight + crisp border (visible on both light and dark themes)
-            ctx.saveGState()
-            ctx.setFillColor(CGColor(red: 1.0, green: 0.84, blue: 0.0, alpha: 0.30))
-            ctx.addPath(path)
-            ctx.fillPath()
-
-            ctx.setStrokeColor(CGColor(red: 1.0, green: 0.72, blue: 0.0, alpha: 0.95))
-            ctx.setLineWidth(max(2.0, 2.2 * scaleX))
-            ctx.addPath(path)
-            ctx.strokePath()
-            ctx.restoreGState()
-        }
-
-        guard let rendered = ctx.makeImage() else { return encodePNG(image) }
-        return encodePNG(rendered)
     }
 
     private func captureContextScreenshot(around cursor: NSPoint, on snap: ScreenSnapshot) async -> Data? {
@@ -979,8 +904,9 @@ final class TextCaptureService {
         fastMode: Bool,
         minimumTextHeight: Float? = nil
     ) async -> [RecognizedWordBox] {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+        let useFast = fastMode || !isAccurateOCRAvailable
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
                 func makeRequest(fast: Bool) -> VNRecognizeTextRequest {
                     let request = VNRecognizeTextRequest()
                     request.recognitionLevel = fast ? .fast : .accurate
@@ -989,17 +915,17 @@ final class TextCaptureService {
                     return request
                 }
 
-                var request = makeRequest(fast: fastMode)
+                var request = makeRequest(fast: useFast)
                 do {
                     try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
                 } catch {
                     // Accurate recognition fails outright on some macOS versions ("E5RT ... Code: 13"). Reading the
                     // text with fast OCR beats treating the screen as empty, which sent ⌘D to the full-screen picker.
-                    guard !fastMode else {
+                    guard !useFast else {
                         continuation.resume(returning: [])
                         return
                     }
-                    NSLog("Muninn: accurate OCR failed (%@); using fast OCR", error.localizedDescription)
+                    markAccurateOCRFailed(error)
                     request = makeRequest(fast: true)
                     do {
                         try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])

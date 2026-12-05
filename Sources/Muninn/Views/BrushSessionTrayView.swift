@@ -31,8 +31,11 @@ final class BrushSession: ObservableObject {
         let picture = captured.screenshotParts.first
         let thumbnail = picture.flatMap { part -> NSImage? in
             guard let original = ScreenshotCompositor.cgImage(fromPNG: part.originalPNG),
-                  let cropped = ScreenshotCompositor.crop(original, to: part.cropRect) else { return nil }
-            return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
+                  let marked = ScreenshotCompositor.render(
+                      [ScreenshotCompositor.Piece(image: original, cropRect: part.cropRect, highlights: part.highlights)],
+                      layout: .stacked
+                  ) else { return nil }
+            return NSImage(cgImage: marked, size: NSSize(width: marked.width, height: marked.height))
         }
         clips.append(Clip(
             phrase: captured.word,
@@ -61,9 +64,11 @@ final class BrushSession: ObservableObject {
 
         let pictures = includeScreenshot ? clips.compactMap(\.picture) : []
         let decoded = pictures.compactMap { part in
-            ScreenshotCompositor.cgImage(fromPNG: part.originalPNG).map { (image: $0, cropRect: part.cropRect) }
+            ScreenshotCompositor.cgImage(fromPNG: part.originalPNG).map {
+                ScreenshotCompositor.Piece(image: $0, cropRect: part.cropRect, highlights: part.highlights)
+            }
         }
-        let cardImage = ScreenshotCompositor.renderPNG(parts: decoded, layout: .stacked)
+        let cardImage = ScreenshotCompositor.renderPNG(decoded, layout: .stacked)
 
         return CapturedContext(
             word: phrase,
