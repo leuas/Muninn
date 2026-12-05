@@ -92,28 +92,37 @@ final class TextCaptureService {
         }
     }
 
-    /// Pre-loads Apple Vision OCR models on the Neural Engine/GPU in the background at app launch
-    /// so the very first shortcut lookup doesn't hit a 1.5–3s cold-start stall.
+    /// Prepares Apple Vision's accurate text recognizer in the background at launch, so the first lookup doesn't
+    /// pay for it. It needs an image with real text: on a blank image recognition stops early. On some macOS versions
+    /// that preparation takes up to a minute and holds up every other Vision text request meanwhile, so it is better
+    /// done now than on the first ⌘D.
     func warmUpOCR() {
         DispatchQueue.global(qos: .utility).async {
-            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let width = 480, height = 64
             guard let ctx = CGContext(
                 data: nil,
-                width: 64,
-                height: 32,
+                width: width,
+                height: height,
                 bitsPerComponent: 8,
                 bytesPerRow: 0,
-                space: colorSpace,
+                space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
             ) else { return }
             ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 32))
-            guard let dummyImage = ctx.makeImage() else { return }
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: CTFontCreateWithName("Helvetica" as CFString, 32, nil),
+                .foregroundColor: CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+            ]
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: "Muninn remembers", attributes: attributes))
+            ctx.textPosition = CGPoint(x: 12, y: 20)
+            CTLineDraw(line, ctx)
+            guard let sample = ctx.makeImage() else { return }
 
             let req = VNRecognizeTextRequest()
             req.recognitionLevel = .accurate
             req.usesLanguageCorrection = true
-            let handler = VNImageRequestHandler(cgImage: dummyImage, options: [:])
+            let handler = VNImageRequestHandler(cgImage: sample, options: [:])
             try? handler.perform([req])
         }
     }
@@ -972,17 +981,32 @@ final class TextCaptureService {
     ) async -> [RecognizedWordBox] {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let request = VNRecognizeTextRequest()
-                request.recognitionLevel = fastMode ? .fast : .accurate
-                request.usesLanguageCorrection = !fastMode
-                request.minimumTextHeight = minimumTextHeight ?? (fastMode ? 0.008 : 0.012)
+                func makeRequest(fast: Bool) -> VNRecognizeTextRequest {
+                    let request = VNRecognizeTextRequest()
+                    request.recognitionLevel = fast ? .fast : .accurate
+                    request.usesLanguageCorrection = !fast
+                    request.minimumTextHeight = minimumTextHeight ?? (fastMode ? 0.008 : 0.012)
+                    return request
+                }
 
-                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                var request = makeRequest(fast: fastMode)
                 do {
-                    try handler.perform([request])
+                    try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
                 } catch {
-                    continuation.resume(returning: [])
-                    return
+                    // Accurate recognition fails outright on some macOS versions ("E5RT ... Code: 13"). Reading the
+                    // text with fast OCR beats treating the screen as empty, which sent ⌘D to the full-screen picker.
+                    guard !fastMode else {
+                        continuation.resume(returning: [])
+                        return
+                    }
+                    NSLog("Muninn: accurate OCR failed (%@); using fast OCR", error.localizedDescription)
+                    request = makeRequest(fast: true)
+                    do {
+                        try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
+                    } catch {
+                        continuation.resume(returning: [])
+                        return
+                    }
                 }
 
                 guard let observations = request.results, !observations.isEmpty else {

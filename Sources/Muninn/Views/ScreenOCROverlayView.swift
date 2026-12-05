@@ -122,6 +122,12 @@ final class ScreenOCROverlayViewModel: ObservableObject {
 
     var hasStrokes: Bool { !strokes.isEmpty }
 
+    /// The brush tip follows the pointer while brushing with the shortcut; in the word picker (`.scan`) it only
+    /// appears while dragging across words, so the picker doesn't look like brush mode.
+    var showsBrushTip: Bool {
+        mode == .brushShortcut || isStroking
+    }
+
     var brushedWords: [RecognizedWordBox] {
         words.filter { brushedWordIDs.contains($0.id) }
     }
@@ -279,7 +285,7 @@ struct ScreenOCROverlayView: View {
                     ctx.stroke(path, with: .color(Self.inkColor.opacity(0.5)), style: ink)
                 }
 
-                if let tip = vm.pointer {
+                if let tip = vm.pointer, vm.showsBrushTip {
                     let radius = ScreenOCROverlayViewModel.brushWidth / 2
                     let circle = Path(ellipseIn: CGRect(x: tip.x - radius, y: tip.y - radius, width: radius * 2, height: radius * 2))
                     ctx.fill(circle, with: .color(Self.inkColor.opacity(0.3)))
@@ -292,7 +298,10 @@ struct ScreenOCROverlayView: View {
                 switch phase {
                 case .active(let location):
                     vm.pointerMoved(to: location)
-                    NSCursor.brush.set()
+                    switch vm.mode {
+                    case .brushShortcut: NSCursor.brush.set()
+                    case .scan: (vm.hoveredWordID == nil ? NSCursor.arrow : NSCursor.pointingHand).set()
+                    }
                 case .ended:
                     vm.pointerMoved(to: nil)
                 }
@@ -319,7 +328,7 @@ struct ScreenOCROverlayView: View {
 
             // Floating top HUD
             HStack(spacing: 12) {
-                Image(systemName: "paintbrush.pointed.fill")
+                Image(systemName: vm.mode == .brushShortcut ? "paintbrush.pointed.fill" : "text.viewfinder")
                     .foregroundColor(.accentColor)
                 if vm.isReadingText || vm.isCommitting {
                     ProgressView()
@@ -348,13 +357,21 @@ struct ScreenOCROverlayView: View {
     }
 }
 
-/// Hosts the overlay so the first click/drag lands even though the panel never activates the app,
-/// and shows the brush cursor over the whole screen.
+/// Hosts the overlay so the first click/drag lands even though the panel never activates the app.
+/// `cursor`, when set, is shown over the whole view (the brush, while brushing with the shortcut).
 final class ScreenOverlayHostingView<Content: View>: NSHostingView<Content> {
+    var cursor: NSCursor? {
+        didSet { window?.invalidateCursorRects(for: self) }
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .brush)
+        if let cursor {
+            addCursorRect(bounds, cursor: cursor)
+        } else {
+            super.resetCursorRects()
+        }
     }
 }
 

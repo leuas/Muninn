@@ -525,7 +525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.hasShadow = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        panel.contentView = ScreenOverlayHostingView(
+        let host = ScreenOverlayHostingView(
             rootView: ScreenOCROverlayView(
                 vm: vm,
                 onClick: { [weak self, weak vm] point in
@@ -545,9 +545,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             )
         )
+        // The brush cursor belongs to the brush shortcut; the word picker keeps the normal pointer
+        host.cursor = vm.mode == .brushShortcut ? .brush : nil
+        panel.contentView = host
         panel.setFrame(vm.screenFrame, display: true)
         panel.makeKeyAndOrderFront(nil)
-        panel.invalidateCursorRects(for: panel.contentView!)
+        panel.invalidateCursorRects(for: host)
         ocrOverlayPanel = panel
         overlayViewModel = vm
         installOverlayKeyMonitor()
