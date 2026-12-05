@@ -91,7 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // so the first lookup after restarting is just as fast as subsequent ones.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.ensureLookupPanel(expanded: true)
-            TextCaptureService.shared.warmUpOCR()
+            TextCaptureService.shared.warmUpOCR(wordLanguage: SettingsStore.shared.targetLanguage)
             DictionaryService.shared.warmUp()
         }
     }

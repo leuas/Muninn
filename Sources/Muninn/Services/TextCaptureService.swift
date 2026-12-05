@@ -83,24 +83,93 @@ final class TextCaptureService: @unchecked Sendable {
     private var cachedDisplays: [CGDirectDisplayID: SCDisplay] = [:]
     private var cachedOwnApp: SCRunningApplication?
 
-    /// Accurate OCR reads words and punctuation noticeably better than fast OCR, but on some macOS versions it fails
-    /// on every request. After the first failure Muninn uses fast OCR for the rest of the launch, instead of paying
-    /// for a failed attempt before every lookup; the next launch tries again.
-    private let accurateOCRLock = NSLock()
-    private var accurateOCRFailed = false
+    // MARK: - Which accurate OCR to use
+    //
+    // Accurate OCR reads words and punctuation noticeably better than fast OCR. On some macOS versions Vision's newest
+    // accurate model fails on every request while the older one (English only) still works. Once a model has failed
+    // in a process, every accurate model fails for the rest of that process, so models are tested one per launch, in
+    // order, and the result is remembered per macOS build:
+    //   launch 1 tests the newest model; if it fails, that launch uses fast OCR and launch 2 tests the older one.
+    // A remembered model that later fails is re-tested (from a clean cache) on the next launch.
 
-    var isAccurateOCRAvailable: Bool {
-        accurateOCRLock.withLock { !accurateOCRFailed }
+    private struct AccurateOCRRecord: Codable {
+        var osBuild: String
+        /// The model that works, once found
+        var working: Int?
+        /// Models that failed their test on this build
+        var failed: [Int]
     }
 
-    private func markAccurateOCRFailed(_ error: Error) {
-        let firstFailure = accurateOCRLock.withLock { () -> Bool in
-            defer { accurateOCRFailed = true }
-            return !accurateOCRFailed
+    private let accurateOCRLock = NSLock()
+    /// `VNRecognizeTextRequestRevision…` in use for accurate OCR, or nil to use fast OCR. Set by `warmUpOCR`.
+    private var accurateRevision: Int?
+    private static let accurateRecordKey = "muninn.accurateOCR"
+    private static var osBuild: String { ProcessInfo.processInfo.operatingSystemVersionString }
+
+    var isAccurateOCRAvailable: Bool {
+        accurateOCRLock.withLock { accurateRevision != nil }
+    }
+
+    private var currentAccurateRevision: Int? {
+        accurateOCRLock.withLock { accurateRevision }
+    }
+
+    private static func loadAccurateRecord() -> AccurateOCRRecord {
+        if let data = UserDefaults.standard.data(forKey: accurateRecordKey),
+           let record = try? JSONDecoder().decode(AccurateOCRRecord.self, from: data),
+           record.osBuild == osBuild {
+            return record
         }
-        if firstFailure {
-            NSLog("Muninn: accurate OCR failed (%@); using fast OCR until next launch", error.localizedDescription)
+        return AccurateOCRRecord(osBuild: osBuild, working: nil, failed: [])
+    }
+
+    private static func saveAccurateRecord(_ record: AccurateOCRRecord) {
+        if let data = try? JSONEncoder().encode(record) {
+            UserDefaults.standard.set(data, forKey: accurateRecordKey)
         }
+    }
+
+    /// A request with `revision` failed: use fast OCR for the rest of this launch (every accurate model fails once
+    /// one has), and if it was the remembered model, re-test it next launch.
+    private func accurateOCRFailed(revision: Int, _ error: Error) {
+        let wasInUse = accurateOCRLock.withLock { () -> Bool in
+            guard accurateRevision == revision else { return false }
+            accurateRevision = nil
+            return true
+        }
+        guard wasInUse else { return }
+        var record = Self.loadAccurateRecord()
+        if record.working == revision {
+            record.working = nil
+            Self.saveAccurateRecord(record)
+        }
+        NSLog("Muninn: accurate OCR (revision %d) failed (%@); using fast OCR until next launch", revision, error.localizedDescription)
+    }
+
+    /// Muninn's own cache of compiled Vision models. A compile that failed or was cut short (Muninn quit mid-way)
+    /// leaves empty entries that macOS then fails to load — for the older model too, which shares parts with the
+    /// newest — without ever recompiling, so each test starts from a clean cache. macOS keys this cache by bundle
+    /// identifier, or by program name when running unbundled (`swift run`).
+    private func clearCompiledModelCache() {
+        let owner = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        try? FileManager.default.removeItem(
+            at: caches.appendingPathComponent(owner).appendingPathComponent("com.apple.e5rt.e5bundlecache")
+        )
+    }
+
+    private static func makeTextRequest(accurateRevision: Int?, minimumTextHeight: Float) -> VNRecognizeTextRequest {
+        let request = VNRecognizeTextRequest()
+        if let accurateRevision {
+            request.recognitionLevel = .accurate
+            request.revision = accurateRevision
+            request.usesLanguageCorrection = true
+        } else {
+            request.recognitionLevel = .fast
+            request.usesLanguageCorrection = false
+        }
+        request.minimumTextHeight = minimumTextHeight
+        return request
     }
 
     private init() {
@@ -113,12 +182,15 @@ final class TextCaptureService: @unchecked Sendable {
         }
     }
 
-    /// Prepares Apple Vision's accurate text recognizer in the background at launch, so the first lookup doesn't
-    /// pay for it — and finds out early if accurate OCR is broken on this system, so the first lookup goes straight
-    /// to fast OCR. It needs an image with real text: on a blank image recognition stops early. On some macOS versions
-    /// that preparation takes up to a minute and holds up every other Vision text request meanwhile, so it is better
-    /// done now than on the first ⌘D.
-    func warmUpOCR() {
+    /// Loads the accurate model in the background at launch so the first lookup doesn't pay for it, or — until one
+    /// is known to work on this macOS build — tests the next one (see "Which accurate OCR to use"). Loading or
+    /// compiling a model can take up to a minute on some systems and holds up every other Vision text request
+    /// meanwhile, so it is better done now than on the first ⌘D. Lookups use fast OCR until this finishes.
+    /// It needs an image with real text: on a blank image recognition stops early.
+    /// - Parameter wordLanguage: the language looked up words are in; the older model only reads English.
+    func warmUpOCR(wordLanguage: String) {
+        var candidates = [VNRecognizeTextRequestRevision3]
+        if wordLanguage.lowercased().contains("english") { candidates.append(VNRecognizeTextRequestRevision1) }
         DispatchQueue.global(qos: .utility).async { [self] in
             let width = 480, height = 64
             guard let ctx = CGContext(
@@ -141,14 +213,42 @@ final class TextCaptureService: @unchecked Sendable {
             CTLineDraw(line, ctx)
             guard let sample = ctx.makeImage() else { return }
 
-            let req = VNRecognizeTextRequest()
-            req.recognitionLevel = .accurate
-            req.usesLanguageCorrection = true
-            do {
-                try VNImageRequestHandler(cgImage: sample, options: [:]).perform([req])
-            } catch {
-                markAccurateOCRFailed(error)
+            func works(_ revision: Int) -> Bool {
+                let request = Self.makeTextRequest(accurateRevision: revision, minimumTextHeight: 0)
+                do {
+                    try VNImageRequestHandler(cgImage: sample, options: [:]).perform([request])
+                    return true
+                } catch {
+                    NSLog("Muninn: accurate OCR revision %d doesn't work here (%@)", revision, error.localizedDescription)
+                    return false
+                }
             }
+
+            var record = Self.loadAccurateRecord()
+            if let working = record.working, candidates.contains(working) {
+                // Known to work on this macOS build: load it
+                if works(working) {
+                    accurateOCRLock.withLock { accurateRevision = working }
+                } else {
+                    record.working = nil // re-test next launch, from a clean cache
+                    Self.saveAccurateRecord(record)
+                }
+                return
+            }
+
+            guard let next = candidates.first(where: { !record.failed.contains($0) }) else {
+                return // none works on this build: fast OCR until macOS changes
+            }
+            clearCompiledModelCache()
+            if works(next) {
+                record.working = next
+                accurateOCRLock.withLock { accurateRevision = next }
+                NSLog("Muninn: using accurate OCR revision %d on %@", next, Self.osBuild)
+            } else {
+                record.failed.append(next)
+                NSLog("Muninn: fast OCR for this launch; the next accurate model is tested next launch")
+            }
+            Self.saveAccurateRecord(record)
         }
     }
 
@@ -249,7 +349,7 @@ final class TextCaptureService: @unchecked Sendable {
             )
 
             if let stripImg = await captureRegionImage(cocoaRect: stripFrame, on: snap) {
-                let ocrStripImg = downscaleForFastOCR(stripImg, maxDimension: 1800) ?? stripImg
+                let ocrStripImg = downscaleForFastOCR(stripImg, maxDimension: Self.ocrMaxDimension) ?? stripImg
                 let stripWords = await recognizeWords(in: ocrStripImg, regionFrame: stripFrame, fastMode: false)
                 if let hit = findWordUnderCursor(cursor: cursor, in: stripWords, maxDistance: 18.0) {
                     let fullContext = buildSurroundingContext(around: hit, in: stripWords)
@@ -325,10 +425,14 @@ final class TextCaptureService: @unchecked Sendable {
         return ScreenCapture(image: image, screenFrame: snap.screenFrame, sourceApp: snap.frontApp, cursor: snap.cursor)
     }
 
-    /// Full-screen OCR. `accurate: false` (~300 ms) is for showing word boxes right away; `accurate: true` (~0.8 s)
-    /// gets spelling and punctuation right and is what brushed phrases are finally read from.
+    /// Captures are only shrunk for OCR beyond this size. Shrinking a 2560-px Retina screen to 1800 px made fast OCR
+    /// miss 9 of 315 words in small UI text, for a saving of 5 ms; this keeps laptop Retina screens at full resolution.
+    private static let ocrMaxDimension: CGFloat = 3000
+
+    /// Full-screen OCR. `accurate: false` (~60 ms) is for showing word boxes right away; `accurate: true` gets
+    /// spelling and punctuation right and is what brushed phrases are finally read from.
     func recognizeScreenWords(in image: CGImage, screenFrame: CGRect, accurate: Bool) async -> [RecognizedWordBox] {
-        let ocrImg = downscaleForFastOCR(image, maxDimension: accurate ? 2400 : 1800) ?? image
+        let ocrImg = downscaleForFastOCR(image, maxDimension: Self.ocrMaxDimension) ?? image
         return await recognizeWords(in: ocrImg, regionFrame: screenFrame, fastMode: !accurate, minimumTextHeight: 0.008)
     }
 
@@ -904,29 +1008,22 @@ final class TextCaptureService: @unchecked Sendable {
         fastMode: Bool,
         minimumTextHeight: Float? = nil
     ) async -> [RecognizedWordBox] {
-        let useFast = fastMode || !isAccurateOCRAvailable
+        let accurateRevision = fastMode ? nil : currentAccurateRevision
+        let textHeight = minimumTextHeight ?? (fastMode ? 0.008 : 0.012)
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async { [self] in
-                func makeRequest(fast: Bool) -> VNRecognizeTextRequest {
-                    let request = VNRecognizeTextRequest()
-                    request.recognitionLevel = fast ? .fast : .accurate
-                    request.usesLanguageCorrection = !fast
-                    request.minimumTextHeight = minimumTextHeight ?? (fastMode ? 0.008 : 0.012)
-                    return request
-                }
-
-                var request = makeRequest(fast: useFast)
+                var request = Self.makeTextRequest(accurateRevision: accurateRevision, minimumTextHeight: textHeight)
                 do {
                     try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
                 } catch {
-                    // Accurate recognition fails outright on some macOS versions ("E5RT ... Code: 13"). Reading the
-                    // text with fast OCR beats treating the screen as empty, which sent ⌘D to the full-screen picker.
-                    guard !useFast else {
+                    // An accurate model can fail outright ("E5RT ... Code: 13"). Reading the text with fast OCR beats
+                    // treating the screen as empty, which sent ⌘D to the full-screen picker.
+                    guard let accurateRevision else {
                         continuation.resume(returning: [])
                         return
                     }
-                    markAccurateOCRFailed(error)
-                    request = makeRequest(fast: true)
+                    accurateOCRFailed(revision: accurateRevision, error)
+                    request = Self.makeTextRequest(accurateRevision: nil, minimumTextHeight: textHeight)
                     do {
                         try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
                     } catch {
