@@ -216,7 +216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activeCaptureTask?.cancel()
         hideLookupPanel()
         hideOCROverlay()
-        // Keep the look-up mode dimming and tray out of the frozen frame
+        // Keep the look-up mode outline and tray out of the frozen frame
         hideSessionChrome()
 
         brushCaptureTask = Task { @MainActor [weak self] in
@@ -300,20 +300,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Look-up session: several brushes, one card
     //
-    // After a brush the screen stays lightly dimmed (click-through, never focused, so a video player keeps the mouse
-    // and Space) and a tray lists the clips. Brushing again adds clips — e.g. the rest of a sentence from the next
+    // After a brush, look-up mode stays on: a thin outline glows around the screen, the menu bar icon turns the accent
+    // color and a tray lists the clips. Nothing covers the content and none of it takes clicks or focus, so a video
+    // player keeps the mouse and Space. Brushing again adds clips — e.g. the rest of a sentence from the next
     // subtitle frame. Return translates every clip as one phrase and saves one card with the pictures stacked;
     // Esc discards. Return and Esc are taken system-wide while the session is open, except while a Muninn window is
     // in use (see `updateSessionKeys`).
 
     private var brushSession: BrushSession?
-    private var sessionDimPanel: NSPanel?
+    private var sessionOutlinePanel: NSPanel?
     private var sessionTrayPanel: NSPanel?
     private var sessionKeysRegistered = false
 
     private func addClip(_ captured: CapturedContext) {
         if brushSession == nil {
             brushSession = BrushSession(screenFrame: captured.screenFrame)
+            statusItem?.button?.contentTintColor = .controlAccentColor
             updateSessionKeys()
         }
         brushSession?.add(captured)
@@ -338,11 +340,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func endSession() {
-        sessionDimPanel?.orderOut(nil)
+        sessionOutlinePanel?.orderOut(nil)
         sessionTrayPanel?.orderOut(nil)
-        sessionDimPanel = nil
+        sessionOutlinePanel = nil
         sessionTrayPanel = nil
         brushSession = nil
+        statusItem?.button?.contentTintColor = nil
         updateSessionKeys()
     }
 
@@ -381,28 +384,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func hideSessionChrome() {
-        sessionDimPanel?.orderOut(nil)
+        sessionOutlinePanel?.orderOut(nil)
         sessionTrayPanel?.orderOut(nil)
     }
 
     private func showSessionChrome() {
         guard let session = brushSession, !session.isEmpty else { return }
 
-        if sessionDimPanel == nil {
-            let dim = NSPanel(
+        if sessionOutlinePanel == nil {
+            let outline = NSPanel(
                 contentRect: session.screenFrame,
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
-            dim.backgroundColor = NSColor.black.withAlphaComponent(0.22)
-            dim.isOpaque = false
-            dim.hasShadow = false
-            dim.ignoresMouseEvents = true
+            outline.backgroundColor = .clear
+            outline.isOpaque = false
+            outline.hasShadow = false
+            outline.ignoresMouseEvents = true
             // Above normal app windows, below Muninn's popup and tray
-            dim.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1)
-            dim.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-            sessionDimPanel = dim
+            outline.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1)
+            outline.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            outline.contentView = NSHostingView(rootView: SessionScreenOutlineView())
+            sessionOutlinePanel = outline
         }
 
         if sessionTrayPanel == nil {
@@ -428,8 +432,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sessionTrayPanel = tray
         }
 
-        sessionDimPanel?.setFrame(session.screenFrame, display: false)
-        sessionDimPanel?.orderFrontRegardless()
+        sessionOutlinePanel?.setFrame(session.screenFrame, display: false)
+        sessionOutlinePanel?.orderFrontRegardless()
         layoutSessionTray()
         sessionTrayPanel?.orderFrontRegardless()
     }

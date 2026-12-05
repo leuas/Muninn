@@ -18,7 +18,7 @@ final class BrushSession: ObservableObject {
     }
 
     @Published private(set) var clips: [Clip] = []
-    /// The screen the session started on; it is the one dimmed while look-up mode is on.
+    /// The screen the session started on; it gets the look-up mode outline.
     let screenFrame: CGRect
 
     init(screenFrame: CGRect) {
@@ -77,6 +77,18 @@ final class BrushSession: ObservableObject {
             fullScreenImage: nil,
             screenFrame: last.screenFrame
         )
+    }
+}
+
+/// Look-up mode's on-screen sign: a thin glowing outline along the screen edges. It leaves the content — subtitles
+/// especially — untouched, and it ignores the mouse.
+struct SessionScreenOutlineView: View {
+    var body: some View {
+        RoundedRectangle(cornerRadius: 12)
+            .strokeBorder(Color.accentColor.opacity(0.9), lineWidth: 3)
+            .shadow(color: Color.accentColor.opacity(0.7), radius: 6)
+            .padding(1)
+            .allowsHitTesting(false)
     }
 }
 

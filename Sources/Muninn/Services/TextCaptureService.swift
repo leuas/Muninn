@@ -858,17 +858,23 @@ final class TextCaptureService {
     }
 
     /// Looking up shareable content takes tens of milliseconds, so it is cached until the screen setup changes.
-    /// Also returns Muninn's own entry so its windows can be excluded from captures.
+    /// Also returns Muninn's own entry so its windows can be excluded from captures. That entry is looked up among all
+    /// apps, not just those with windows on screen: Muninn often has nothing showing when this runs, and missing it
+    /// once meant its look-up mode overlay could end up in later screenshots. A result without it is not cached.
     private func shareableDisplay(for displayID: CGDirectDisplayID) async -> (SCDisplay, SCRunningApplication?)? {
         if let cached = cachedDisplay(for: displayID) {
             return cached
         }
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
             return nil
         }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let ownApp = content.applications.first { $0.processID == ownPID }
-        cacheDisplays(content.displays, ownApp: ownApp)
+        if ownApp != nil {
+            cacheDisplays(content.displays, ownApp: ownApp)
+        } else {
+            NSLog("Muninn: own app not listed by ScreenCaptureKit; its windows can't be excluded from this capture")
+        }
         return content.displays.first { $0.displayID == displayID }.map { ($0, ownApp) }
     }
 
