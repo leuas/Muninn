@@ -16,10 +16,30 @@ Press `⌘D` on any word, anywhere on screen — definitions appear cleanly, and
   <img src="docs/demo-lookup.gif" alt="Lookup popup for the word grind, showing definitions and a Saved to Collection confirmation" />
 </p>
 
+Can't point at a single word? Brush over any text on screen — a phrase, a sentence, or a whole multi-line quote — and Muninn reads it with on-device OCR, explains its meaning in context, and saves it to your collection:
+
+<p align="center">
+  <img src="docs/demo-brush-lookup.gif" alt="Brushing over the phrase walk-in refrigerator to get its in-context meaning and save it to the collection" />
+</p>
+
+<p align="center">
+  <img src="docs/demo-brush-sentence.gif" alt="Brushing over a sentence to get its in-context meaning, then saving it to the collection" />
+</p>
+
+<p align="center">
+  <img src="docs/demo-brush-quote.gif" alt="Brushing over a multi-line quote to get a plain-language explanation and save it to the collection" />
+</p>
+
 Review and edit every saved word, its context sentence, and its highlighted screenshot in one place — then export to Anki:
 
 <p align="center">
   <img src="docs/demo-collection.gif" alt="Word Collection window with the Anki card preview for shakeout" />
+</p>
+
+Cards can hold several screenshots. Drag to reposition each one, zoom, trim its edges with the sliders, and choose a stacked or side-by-side layout before applying:
+
+<p align="center">
+  <img src="docs/demo-edit-screenshots.png" width="80%" alt="Edit Screenshots dialog with three stacked screenshots, drag-and-zoom controls, edge-trim sliders, and Stacked / Side by Side layout toggle" />
 </p>
 
 Quick lookup, full-screen clickable OCR, the collection, and settings are one click away in the menu bar:
