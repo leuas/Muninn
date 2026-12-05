@@ -12,18 +12,30 @@ final class LookupPopupViewModel: ObservableObject {
     var onLayoutChange: ((Bool) -> Void)?
     private var activeTask: Task<Void, Never>?
     private var savedItemIDForCurrentLookup: UUID?
+    /// Brushed selections are saved once the lookup (including the AI translation) finishes.
+    private var saveWhenComplete = false
 
     var isExpanded: Bool {
         isLoading || result != nil
     }
 
-    func performLookup(captured: CapturedContext) {
+    /// Multi-word queries (phrases, sentences) get smaller type than a single headword.
+    var isPhraseQuery: Bool {
+        (result?.queryWord ?? queryText).contains(" ")
+    }
+
+    func performLookup(captured: CapturedContext, saveToCollection: Bool = false) {
         activeTask?.cancel()
         self.savedItemIDForCurrentLookup = nil
+        self.saveWhenComplete = saveToCollection
         self.queryText = captured.word
-        self.statusNote = captured.word.isEmpty
-            ? "No word detected — type a word above or click Scan Screen."
-            : (captured.usedOCR ? "Captured via OCR" : nil)
+        if captured.word.isEmpty {
+            self.statusNote = "No word detected — type a word above or click Scan Screen."
+        } else if saveToCollection {
+            self.statusNote = "Brushed text — it will be saved to your collection once translated."
+        } else {
+            self.statusNote = captured.usedOCR ? "Captured via OCR" : nil
+        }
 
         guard !captured.word.isEmpty else {
             self.result = nil
@@ -74,6 +86,7 @@ final class LookupPopupViewModel: ObservableObject {
         guard !trimmed.isEmpty else { return }
         activeTask?.cancel()
         self.savedItemIDForCurrentLookup = nil
+        self.saveWhenComplete = false
         self.queryText = trimmed
         self.statusNote = nil
 
@@ -112,10 +125,13 @@ final class LookupPopupViewModel: ObservableObject {
             if !updated.displayableExplanation.isEmpty { existing.definition = updated.primaryDefinitionSummary }
             if existing.phonetic.isEmpty && !updated.phonetic.isEmpty { existing.phonetic = updated.phonetic }
             WordStore.shared.update(existing)
-        } else if !stillLoadingMore && SettingsStore.shared.autoSaveLookups && !self.isSaved {
+        } else if !stillLoadingMore && (SettingsStore.shared.autoSaveLookups || saveWhenComplete) && !self.isSaved {
             let saved = WordStore.shared.add(from: updated)
             self.savedItemIDForCurrentLookup = saved.id
             self.isSaved = true
+            if saveWhenComplete {
+                self.statusNote = "Brushed text saved to your collection."
+            }
         }
     }
 
@@ -191,7 +207,8 @@ struct LookupPopupView: View {
                         // Header row: word, IPA, speak button
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(result.queryWord)
-                                .font(.system(size: 22, weight: .bold))
+                                .font(.system(size: viewModel.isPhraseQuery ? 16 : 22, weight: viewModel.isPhraseQuery ? .semibold : .bold))
+                                .fixedSize(horizontal: false, vertical: true)
                             if !result.phonetic.isEmpty {
                                 Text(result.phonetic)
                                     .font(.system(size: 13))
@@ -226,8 +243,9 @@ struct LookupPopupView: View {
                                 }
                                 if !result.displayableTranslation.isEmpty {
                                     Text(result.displayableTranslation)
-                                        .font(.system(size: 20, weight: .bold))
+                                        .font(.system(size: viewModel.isPhraseQuery ? 16 : 20, weight: .bold))
                                         .fixedSize(horizontal: false, vertical: true)
+                                        .textSelection(.enabled)
                                 }
                                 if !result.displayableExplanation.isEmpty {
                                     Text(result.displayableExplanation)

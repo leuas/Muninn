@@ -110,6 +110,11 @@ struct SettingsView: View {
                         .tint(settings.hotkey == preset ? .accentColor : nil)
                     }
                 }
+
+                Text("Tap \(settings.hotkey.displayTitle) to look up the word under the cursor. Hold it to get a brush: paint over a phrase or sentence, then release to translate it and save it to your collection.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section("Capture & Lookup Behavior") {

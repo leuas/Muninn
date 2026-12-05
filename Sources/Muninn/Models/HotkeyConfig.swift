@@ -1,3 +1,4 @@
+import AppKit
 import Carbon
 import Foundation
 
@@ -43,6 +44,16 @@ struct HotkeyConfig: Codable, Equatable {
         .optionD,
         .controlOptionD
     ]
+
+    /// Whether every modifier this shortcut needs is still held in `flags`.
+    func modifiersHeld(in flags: NSEvent.ModifierFlags) -> Bool {
+        let required: [(carbon: Int, flag: NSEvent.ModifierFlags)] = [
+            (cmdKey, .command), (optionKey, .option), (controlKey, .control), (shiftKey, .shift)
+        ]
+        return required.allSatisfy { mod in
+            (modifiers & UInt32(mod.carbon)) == 0 || flags.contains(mod.flag)
+        }
+    }
 
     static func symbolString(keyCode: UInt32, modifiers: UInt32) -> String {
         var parts = ""

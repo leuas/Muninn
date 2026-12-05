@@ -4,7 +4,8 @@ import Foundation
 final class GlobalHotkeyManager {
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
-    private var handler: (() -> Void)?
+    private var onPress: (() -> Void)?
+    private var onRelease: (() -> Void)?
 
     private let hotKeyID = EventHotKeyID(signature: OSType(0x4C4B5550), id: 1) // "LKUP"
 
@@ -19,9 +20,12 @@ final class GlobalHotkeyManager {
         }
     }
 
-    func register(config: HotkeyConfig, onTrigger: @escaping () -> Void) {
+    /// `onPress` fires when the shortcut goes down and `onRelease` when it comes back up, so callers can tell
+    /// a quick tap from a press-and-hold.
+    func register(config: HotkeyConfig, onPress: @escaping () -> Void, onRelease: @escaping () -> Void) {
         unregister()
-        self.handler = onTrigger
+        self.onPress = onPress
+        self.onRelease = onRelease
 
         var ref: EventHotKeyRef?
         let status = RegisterEventHotKey(
@@ -47,10 +51,10 @@ final class GlobalHotkeyManager {
     }
 
     private func installEventHandler() {
-        var eventType = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
+        var eventTypes = [
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))
+        ]
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         let callback: EventHandlerUPP = { _, event, userData in
@@ -67,8 +71,13 @@ final class GlobalHotkeyManager {
             )
             if status == noErr && pressedID.signature == OSType(0x4C4B5550) && pressedID.id == 1 {
                 let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
+                let isRelease = GetEventKind(event) == UInt32(kEventHotKeyReleased)
                 DispatchQueue.main.async {
-                    manager.handler?()
+                    if isRelease {
+                        manager.onRelease?()
+                    } else {
+                        manager.onPress?()
+                    }
                 }
                 return noErr
             }
@@ -78,8 +87,8 @@ final class GlobalHotkeyManager {
         InstallEventHandler(
             GetEventDispatcherTarget(),
             callback,
-            1,
-            &eventType,
+            eventTypes.count,
+            &eventTypes,
             selfPtr,
             &eventHandlerRef
         )

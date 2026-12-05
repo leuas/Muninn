@@ -31,7 +31,8 @@ Quick lookup, full-screen clickable OCR, the collection, and settings are one cl
 ## Why Muninn?
 
 - **Works everywhere on screen**: Reads selected text via macOS Accessibility (with a non-destructive clipboard fallback for browsers and Electron apps) and seamlessly falls back to on-device **Apple Vision OCR** for games, images, videos, and scanned PDFs.
-- **Full-screen clickable OCR**: Press `⌘D` on empty space (or click **Scan Screen**) to freeze the screen and click any detected word.
+- **Full-screen clickable OCR**: Press `⌘D` on empty space (or click **Scan Screen**) to freeze the screen and click any detected word — or brush across a phrase or sentence.
+- **Hold to brush & translate**: **Hold** `⌘D` and a brush appears. Paint over a group of words or a whole sentence (several strokes are fine), release the shortcut, and Muninn translates it and saves it to your collection with its punctuation intact. Sentence translation uses the AI provider from Settings.
 - **Built for real reading**: Automatically stitches **hyphenated line breaks** (e.g. `bar-` + `coded` → `barcoded`, `fault-` + `tolerant` → `fault-tolerant`), filters out sidebars to capture clean single-column context, and tightly crops card screenshots around the sentence with the target word highlighted.
 - **Fast, non-flickering lookups**: Caches looked-up words in memory, fetches structured EN→EN definitions from [Free Dictionary API](https://dictionaryapi.dev/) and [Wiktionary](https://www.wiktionary.org/) (with offline **macOS Dictionary** fallback), and streams optional **BYOK AI** contextual translations in parallel.
 - **First-class Anki workflow**: Save words with `⌘S`, review and edit every field in the collection window, and export directly to `.apkg` (with light/dark `Muninn v2` card templates, sentence word highlighting, and embedded screenshots), `.tsv`, `.csv`, or **AnkiConnect**.
@@ -79,9 +80,10 @@ Grant these in **System Settings → Privacy & Security** (or directly via **Mun
 
 | Shortcut / Action | What it does |
 | :--- | :--- |
-| **`⌘D`** *(customizable)* | Look up the selected word or the word under your cursor. If no word is under the cursor, opens the full-screen clickable OCR overlay. |
+| **`⌘D`** *(customizable)* | **Tap**: look up the selected word or the word under your cursor. If no word is under the cursor, opens the full-screen clickable OCR overlay. |
+| **Hold `⌘D`** | Shows a brush: paint over a phrase or sentence, then release to translate it and save it to your collection. Holding and releasing without brushing works like a tap. |
 | **`⌘S`** *(in popup)* | Save the current word, context sentence, AI translation, and highlighted screenshot to your collection. |
-| **`Esc`** | Dismiss the popup or OCR overlay. |
+| **`Esc`** | Dismiss the popup, OCR overlay, or brush. |
 | **Menu Bar Icon** | Quick manual lookup, trigger **Scan Full Screen**, open **Word Collection & Export**, or open **Settings**. |
 
 Capture mode can be switched in **Settings**: **Auto (Selection → Cursor OCR)**, **Selected Text Only**, or **Cursor OCR Only**.

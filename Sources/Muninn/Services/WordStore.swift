@@ -10,6 +10,18 @@ final class WordStore: ObservableObject {
     let screenshotsDirectory: URL
     private let wordsFileURL: URL
 
+    /// Writes are coalesced and done off the main thread: the collection editor saves on every keystroke.
+    private let saveQueue = DispatchQueue(label: "com.muninn.wordstore.save", qos: .utility)
+    private var pendingSave: DispatchWorkItem?
+    private static let saveDelay: TimeInterval = 0.5
+
+    /// Decoded screenshots by filename. Changing a screenshot always writes a new filename, so entries never go stale.
+    private let imageCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+
     private init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let newDirectory = base.appendingPathComponent("Muninn", isDirectory: true)
@@ -99,15 +111,22 @@ final class WordStore: ObservableObject {
     }
 
     func screenshotImage(for word: SavedWord) -> NSImage? {
-        guard let url = screenshotURL(for: word) else { return nil }
-        return NSImage(contentsOf: url)
+        cachedImage(named: word.screenshotFilename)
     }
 
     func originalScreenshotImage(for word: SavedWord) -> NSImage? {
-        guard let filename = word.originalScreenshotFilename else { return nil }
+        cachedImage(named: word.originalScreenshotFilename)
+    }
+
+    private func cachedImage(named filename: String?) -> NSImage? {
+        guard let filename else { return nil }
+        if let cached = imageCache.object(forKey: filename as NSString) {
+            return cached
+        }
         let url = screenshotsDirectory.appendingPathComponent(filename)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return NSImage(contentsOf: url)
+        guard let image = NSImage(contentsOf: url) else { return nil }
+        imageCache.setObject(image, forKey: filename as NSString)
+        return image
     }
 
     /// Saves a non-destructive crop: updates the displayed/exported `shot_` image and remembers `cropRect`,
@@ -190,12 +209,32 @@ final class WordStore: ObservableObject {
         }
     }
 
+    /// Schedules a write of the current collection; bursts of edits produce a single write.
     private func save() {
+        pendingSave?.cancel()
+        let snapshot = words
+        let url = wordsFileURL
+        let work = DispatchWorkItem { Self.write(snapshot, to: url) }
+        pendingSave = work
+        saveQueue.asyncAfter(deadline: .now() + Self.saveDelay, execute: work)
+    }
+
+    /// Writes any scheduled save immediately. Call before the app quits.
+    func flushPendingSave() {
+        guard let work = pendingSave else { return }
+        work.cancel()
+        pendingSave = nil
+        let snapshot = words
+        let url = wordsFileURL
+        saveQueue.sync { Self.write(snapshot, to: url) }
+    }
+
+    private static func write(_ words: [SavedWord], to url: URL) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         if let data = try? encoder.encode(words) {
-            try? data.write(to: wordsFileURL, options: .atomic)
+            try? data.write(to: url, options: .atomic)
         }
     }
 }

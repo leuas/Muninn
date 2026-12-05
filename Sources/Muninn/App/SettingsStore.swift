@@ -77,15 +77,15 @@ final class SettingsStore: ObservableObject {
     }
 
     static let defaultAIPromptTemplate = """
-    Captured token (exact spelling; do not switch to a related word or lemma): \"{{word}}\"
+    Captured text (a word, phrase, or sentence; exact spelling; do not switch to a related word or lemma): \"{{word}}\"
     Word language: {{targetLanguage}}
     Translate into: {{nativeLanguage}}
     {{contextClause}}
 
     Return ONLY minified JSON (no markdown, no code fences) with these string keys:
-    - \"partOfSpeech\": one label for THIS token in the sentence (noun, verb, adjective, adverb, idiom, phrase), or \"\".
-    - \"phonetic\": IPA for this token, or \"\".
-    - \"translation\": a short {{nativeLanguage}} translation of this token as used here (2–6 words).
+    - \"partOfSpeech\": one label for THIS text in the sentence (noun, verb, adjective, adverb, idiom, phrase, sentence), or \"\".
+    - \"phonetic\": IPA for a single word or short phrase, or \"\" for a sentence.
+    - \"translation\": a natural {{nativeLanguage}} translation of this text as used here (2–6 words for a word or phrase; translate a sentence in full).
     - \"explanation\": one short {{targetLanguage}} sentence, max 25 words, of the meaning in this sentence.
 
     Follow the sentence's sense, not the dictionary's first entry. No other keys.

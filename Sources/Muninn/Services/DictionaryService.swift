@@ -7,8 +7,20 @@ final class DictionaryService {
 
     private let dictSession: URLSession
     private let aiSession: URLSession
-    private var cache: [String: LookupResult] = [:]
-    private let cacheLock = NSLock()
+    /// Bounded, thread-safe lookup cache. Entries never carry screenshots: those belong to a single capture, and
+    /// keeping them here grew memory by ~1 MB per lookup for the life of the app.
+    private let cache: NSCache<NSString, CacheEntry> = {
+        let cache = NSCache<NSString, CacheEntry>()
+        cache.countLimit = 500
+        return cache
+    }()
+    private final class CacheEntry {
+        let result: LookupResult
+        init(_ result: LookupResult) { self.result = result }
+    }
+    /// One lemma tagger reused under a lock; creating an NLTagger per call costs ~0.5 ms each time.
+    private let lemmaTagger = NLTagger(tagSchemes: [.lemma])
+    private let lemmaLock = NSLock()
 
     private init() {
         let dictConfig = URLSessionConfiguration.default
@@ -36,11 +48,24 @@ final class DictionaryService {
     }
 
     private func getCached(_ key: String) -> LookupResult? {
-        cacheLock.withLock { cache[key] }
+        cache.object(forKey: key as NSString)?.result
     }
 
     private func setCached(_ key: String, value: LookupResult) {
-        cacheLock.withLock { cache[key] = value }
+        let withoutScreenshots = LookupResult(
+            queryWord: value.queryWord,
+            lemma: value.lemma,
+            phonetic: value.phonetic,
+            meanings: value.meanings,
+            translation: value.translation,
+            aiExplanation: value.aiExplanation,
+            aiError: value.aiError,
+            sourceName: value.sourceName,
+            contextSentence: value.contextSentence,
+            sourceApp: value.sourceApp,
+            screenshotPNGData: nil
+        )
+        cache.setObject(CacheEntry(withoutScreenshots), forKey: key as NSString)
     }
 
     /// Instant synchronous offline lookup (~2ms) so the popup displays a definition immediately.
@@ -439,10 +464,12 @@ final class DictionaryService {
 
     private func lemmatize(_ text: String) -> String {
         guard !text.isEmpty, !text.contains(" ") else { return text }
-        let tagger = NLTagger(tagSchemes: [.lemma])
-        tagger.string = text
-        let (tag, _) = tagger.tag(at: text.startIndex, unit: .word, scheme: .lemma)
-        if let lemma = tag?.rawValue, !lemma.isEmpty {
+        let lemma = lemmaLock.withLock { () -> String? in
+            lemmaTagger.string = text
+            let (tag, _) = lemmaTagger.tag(at: text.startIndex, unit: .word, scheme: .lemma)
+            return tag?.rawValue
+        }
+        if let lemma, !lemma.isEmpty {
             return lemma
         }
         return text

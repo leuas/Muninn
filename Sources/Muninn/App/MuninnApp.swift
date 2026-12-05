@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import SwiftUI
 
 @main
@@ -22,11 +23,15 @@ final class ScreenOverlayPanel: NSPanel {
     override var canBecomeMain: Bool { true }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var lookupPanel: FloatingLookupPanel?
     private var ocrOverlayPanel: ScreenOverlayPanel?
+    private var overlayViewModel: ScreenOCROverlayViewModel?
+    private var overlayKeyMonitor: Any?
+    private var holdBrushTask: Task<Void, Never>?
     private var collectionWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var outsideClickMonitor: Any?
@@ -39,6 +44,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        WordStore.shared.flushPendingSave()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -141,8 +150,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func registerHotkey(_ config: HotkeyConfig) {
-        hotkeyManager.register(config: config) { [weak self] in
-            self?.handleGlobalShortcutTriggered()
+        hotkeyManager.register(
+            config: config,
+            onPress: { [weak self] in self?.shortcutPressed() },
+            onRelease: { [weak self] in self?.shortcutReleased() }
+        )
+    }
+
+    // MARK: - Shortcut: tap to look up, hold to brush
+
+    /// How long the shortcut has to stay down before it becomes the brush instead of a normal lookup.
+    private static let brushHoldDelay: TimeInterval = 0.28
+
+    private enum ShortcutState {
+        case idle
+        /// Down, but not yet long enough to count as a hold.
+        case waitingForHold(DispatchWorkItem)
+        /// Held: the brush overlay is being prepared or is on screen.
+        case brushing
+        /// The brush was cancelled with Esc while the shortcut was still held; its release does nothing.
+        case cancelled
+    }
+
+    private var shortcutState: ShortcutState = .idle
+
+    private func shortcutPressed() {
+        switch shortcutState {
+        case .idle, .cancelled:
+            let hold = DispatchWorkItem { [weak self] in self?.beginHoldBrush() }
+            shortcutState = .waitingForHold(hold)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.brushHoldDelay, execute: hold)
+        case .waitingForHold, .brushing:
+            break // key repeat while held
+        }
+    }
+
+    private func shortcutReleased() {
+        let state = shortcutState
+        shortcutState = .idle
+        switch state {
+        case .waitingForHold(let hold):
+            hold.cancel()
+            handleGlobalShortcutTriggered()
+        case .brushing:
+            if let vm = overlayViewModel, vm.mode == .holdToBrush {
+                commitOverlay(vm, clickAt: nil)
+            } else {
+                // Let go before the brush overlay appeared: treat it as a normal tap.
+                holdBrushTask?.cancel()
+                handleGlobalShortcutTriggered()
+            }
+        case .idle, .cancelled:
+            break
+        }
+    }
+
+    private func beginHoldBrush() {
+        guard case .waitingForHold = shortcutState else { return }
+        shortcutState = .brushing
+        activeCaptureTask?.cancel()
+        hideLookupPanel()
+        hideOCROverlay()
+
+        holdBrushTask = Task { @MainActor [weak self] in
+            // Freeze the screen before anything of ours is drawn on it
+            let shot = await TextCaptureService.shared.captureFullScreen()
+            guard let self, !Task.isCancelled, case .brushing = self.shortcutState else { return }
+            guard let shot else {
+                // No Screen Recording permission (or capture failed): the release falls back to a normal lookup.
+                return
+            }
+            self.presentOverlay(ScreenOCROverlayViewModel(
+                mode: .holdToBrush,
+                image: shot.image,
+                screenFrame: shot.screenFrame,
+                sourceApp: shot.sourceApp
+            ))
         }
     }
 
@@ -167,12 +250,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             if !captured.screenOCRWords.isEmpty, let fullImage = captured.fullScreenImage {
-                self.showOCROverlay(
-                    words: captured.screenOCRWords,
-                    fullImage: fullImage,
+                self.presentOverlay(ScreenOCROverlayViewModel(
+                    mode: .scan,
+                    image: fullImage,
                     screenFrame: captured.screenFrame,
-                    sourceApp: captured.sourceApp
-                )
+                    sourceApp: captured.sourceApp,
+                    words: captured.screenOCRWords
+                ))
                 return
             }
 
@@ -189,12 +273,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? await Task.sleep(nanoseconds: 120_000_000)
             let captured = await TextCaptureService.shared.scanFullScreenNow()
             if !captured.screenOCRWords.isEmpty, let fullImage = captured.fullScreenImage {
-                self.showOCROverlay(
-                    words: captured.screenOCRWords,
-                    fullImage: fullImage,
+                self.presentOverlay(ScreenOCROverlayViewModel(
+                    mode: .scan,
+                    image: fullImage,
                     screenFrame: captured.screenFrame,
-                    sourceApp: captured.sourceApp
-                )
+                    sourceApp: captured.sourceApp,
+                    words: captured.screenOCRWords
+                ))
             } else {
                 self.popupViewModel.performLookup(captured: captured)
                 self.showLookupPanel(near: captured.cursorLocation, expanded: false)
@@ -202,14 +287,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: - Full-Screen Interactive OCR Overlay
+    // MARK: - Full-Screen Word Overlay (click a word, or brush across words)
 
-    private func showOCROverlay(words: [RecognizedWordBox], fullImage: CGImage, screenFrame: CGRect, sourceApp: String) {
+    private func presentOverlay(_ vm: ScreenOCROverlayViewModel) {
         hideOCROverlay()
 
+        // Non-activating, so the app you were reading keeps focus (and its text selection) underneath.
         let panel = ScreenOverlayPanel(
-            contentRect: screenFrame,
-            styleMask: [.borderless],
+            contentRect: vm.screenFrame,
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -219,39 +305,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.hasShadow = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let overlayVM = ScreenOCROverlayViewModel(words: words, cgImage: fullImage, screenFrame: screenFrame)
-        let host = NSHostingView(
+        panel.contentView = ScreenOverlayHostingView(
             rootView: ScreenOCROverlayView(
-                vm: overlayVM,
-                onSelectWords: { [weak self] selectedBoxes in
-                    guard let self else { return }
-                    self.hideOCROverlay()
-                    guard let ctx = TextCaptureService.shared.captureSelectionFromOverlay(
-                        selectedBoxes: selectedBoxes,
-                        allWords: words,
-                        fullImage: fullImage,
-                        screenFrame: screenFrame,
-                        sourceApp: sourceApp,
-                        includeScreenshot: SettingsStore.shared.captureScreenshotOnLookup
-                    ) else { return }
-                    self.popupViewModel.performLookup(captured: ctx)
-                    self.showLookupPanel(near: ctx.cursorLocation, expanded: true)
+                vm: vm,
+                onClick: { [weak self, weak vm] point in
+                    guard let self, let vm else { return }
+                    if vm.word(at: point) == nil {
+                        self.cancelOverlay()
+                    } else {
+                        self.commitOverlay(vm, clickAt: point)
+                    }
+                },
+                onCommitBrush: { [weak self, weak vm] in
+                    guard let self, let vm else { return }
+                    self.commitOverlay(vm, clickAt: nil)
                 },
                 onCancel: { [weak self] in
-                    self?.hideOCROverlay()
+                    self?.cancelOverlay()
                 }
             )
         )
-        panel.contentView = host
-        panel.setFrame(screenFrame, display: true)
+        panel.setFrame(vm.screenFrame, display: true)
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        self.ocrOverlayPanel = panel
+        panel.invalidateCursorRects(for: panel.contentView!)
+        ocrOverlayPanel = panel
+        overlayViewModel = vm
+        installOverlayKeyMonitor()
+        vm.startRecognition()
+    }
+
+    /// Looks up what was picked on the overlay. A click looks up one word; a brush selection is looked up,
+    /// translated and saved to the collection.
+    private func commitOverlay(_ vm: ScreenOCROverlayViewModel, clickAt clickPoint: CGPoint?) {
+        guard overlayViewModel === vm, !vm.isCommitting else { return }
+
+        if clickPoint == nil && !vm.hasStrokes {
+            // Held the shortcut but never brushed: behave like a tap.
+            hideOCROverlay()
+            if vm.mode == .holdToBrush { handleGlobalShortcutTriggered() }
+            return
+        }
+
+        vm.isCommitting = true
+        Task { @MainActor [weak self] in
+            let picked = await vm.finalSelection(clickAt: clickPoint)
+            guard let self, self.overlayViewModel === vm else { return } // cancelled meanwhile
+            self.hideOCROverlay()
+            guard let ctx = TextCaptureService.shared.captureSelectionFromOverlay(
+                selectedBoxes: picked,
+                allWords: vm.words,
+                fullImage: vm.image,
+                screenFrame: vm.screenFrame,
+                sourceApp: vm.sourceApp,
+                includeScreenshot: SettingsStore.shared.captureScreenshotOnLookup
+            ) else { return }
+            self.popupViewModel.performLookup(captured: ctx, saveToCollection: clickPoint == nil)
+            self.showLookupPanel(near: ctx.cursorLocation, expanded: true)
+        }
+    }
+
+    private func cancelOverlay() {
+        hideOCROverlay()
+        if case .brushing = shortcutState {
+            shortcutState = .cancelled
+        }
     }
 
     private func hideOCROverlay() {
+        overlayViewModel?.cancelRecognition()
+        overlayViewModel = nil
         ocrOverlayPanel?.orderOut(nil)
         ocrOverlayPanel = nil
+        if let monitor = overlayKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            overlayKeyMonitor = nil
+        }
+    }
+
+    /// While the overlay is key: Esc cancels (even with the shortcut's modifiers held), and the shortcut's key-up or
+    /// modifier release also ends a hold, in case the global hotkey's release event never arrives.
+    private func installOverlayKeyMonitor() {
+        if let monitor = overlayKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        overlayKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
+            guard let self else { return event }
+            let hotkey = SettingsStore.shared.hotkey
+            switch event.type {
+            case .keyDown where event.keyCode == UInt16(kVK_Escape):
+                self.cancelOverlay()
+                return nil
+            case .keyUp where UInt32(event.keyCode) == hotkey.keyCode:
+                self.shortcutReleased()
+            case .flagsChanged where !hotkey.modifiersHeld(in: event.modifierFlags):
+                self.shortcutReleased()
+            default:
+                break
+            }
+            return event
+        }
     }
 
     // MARK: - Floating Dictionary Popup

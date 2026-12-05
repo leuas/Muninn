@@ -1,81 +1,215 @@
 import AppKit
 import SwiftUI
 
+/// State for the full-screen word overlay. It is shown in two ways:
+/// - `.scan`: from Scan Screen (or a lookup with no word under the cursor). Click a word to look it up, or
+///   brush across words and let go of the mouse to translate & save them.
+/// - `.holdToBrush`: while the lookup shortcut is held. Brush over words (several strokes are fine) and
+///   release the shortcut to translate & save them.
+///
+/// Fast OCR fills in word boxes right away; an accurate pass then replaces them. Whatever is finally looked up
+/// is read from the accurate pass, because fast OCR misspells words and drops punctuation.
+@MainActor
 final class ScreenOCROverlayViewModel: ObservableObject {
-    @Published var hoveredWordID: UUID?
-    @Published var dragStart: CGPoint?
-    @Published var dragCurrent: CGPoint?
-    @Published var draggedWordIDs: Set<UUID> = []
+    enum Mode {
+        case scan
+        case holdToBrush
+    }
 
-    let words: [RecognizedWordBox]
+    static let brushWidth: CGFloat = 18
+    /// Spacing between interpolated stroke samples, so fast strokes can't skip short words like "a" or "of".
+    private static let sampleSpacing: CGFloat = 3
+
+    let mode: Mode
+    let image: CGImage
     let backgroundImage: NSImage
     let screenFrame: CGRect
+    let sourceApp: String
 
-    init(words: [RecognizedWordBox], cgImage: CGImage, screenFrame: CGRect) {
-        self.words = words
-        self.backgroundImage = NSImage(cgImage: cgImage, size: screenFrame.size)
+    @Published private(set) var words: [RecognizedWordBox]
+    @Published private(set) var isReadingText = false
+    @Published private(set) var strokes: [[CGPoint]] = []
+    @Published private(set) var brushedWordIDs: Set<UUID> = []
+    @Published private(set) var pointer: CGPoint?
+    @Published private(set) var hoveredWordID: UUID?
+    /// Set while the final text is being read, so the HUD can say so.
+    @Published var isCommitting = false
+
+    private var isStroking = false
+    private var recognitionTask: Task<Void, Never>?
+
+    init(mode: Mode, image: CGImage, screenFrame: CGRect, sourceApp: String, words: [RecognizedWordBox] = []) {
+        self.mode = mode
+        self.image = image
+        self.backgroundImage = NSImage(cgImage: image, size: screenFrame.size)
         self.screenFrame = screenFrame
+        self.sourceApp = sourceApp
+        self.words = words
     }
 
-    var dragRect: CGRect? {
-        guard let s = dragStart, let c = dragCurrent else { return nil }
-        let x = min(s.x, c.x)
-        let y = min(s.y, c.y)
-        let w = abs(c.x - s.x)
-        let h = abs(c.y - s.y)
-        guard w > 8 || h > 8 else { return nil }
-        return CGRect(x: x, y: y, width: w, height: h)
+    // MARK: OCR
+
+    func startRecognition() {
+        guard recognitionTask == nil else { return }
+        let image = self.image
+        let frame = screenFrame
+        let needsFastPass = words.isEmpty
+        isReadingText = true
+
+        recognitionTask = Task { [weak self] in
+            if needsFastPass {
+                let fast = await TextCaptureService.shared.recognizeScreenWords(in: image, screenFrame: frame, accurate: false)
+                guard !Task.isCancelled else { return }
+                if !fast.isEmpty { self?.replaceWords(fast) }
+            }
+            let accurate = await TextCaptureService.shared.recognizeScreenWords(in: image, screenFrame: frame, accurate: true)
+            guard let self, !Task.isCancelled else { return }
+            self.isReadingText = false
+            if !accurate.isEmpty { self.replaceWords(accurate) }
+        }
     }
+
+    func cancelRecognition() {
+        recognitionTask?.cancel()
+    }
+
+    /// Waits for the accurate OCR pass, then returns the picked words from it: the word at `clickPoint`, or
+    /// every brushed word when there is no click.
+    func finalSelection(clickAt clickPoint: CGPoint?) async -> [RecognizedWordBox] {
+        let clickedBeforeUpgrade = clickPoint.flatMap { word(at: $0) }
+        await recognitionTask?.value
+        if let clickPoint {
+            return (word(at: clickPoint) ?? clickedBeforeUpgrade).map { [$0] } ?? []
+        }
+        return brushedWords
+    }
+
+    private func replaceWords(_ newWords: [RecognizedWordBox]) {
+        words = newWords
+        hoveredWordID = pointer.flatMap { word(at: $0)?.id }
+        brushedWordIDs = []
+        markBrushedWords(touchedBy: strokes.flatMap { $0 })
+    }
+
+    // MARK: Geometry (local overlay coordinates, top-left origin)
 
     func localRect(for box: RecognizedWordBox) -> CGRect {
-        let localX = box.screenRect.minX - screenFrame.minX
-        let localY = screenFrame.maxY - box.screenRect.maxY
-        return CGRect(x: localX, y: localY, width: box.screenRect.width, height: box.screenRect.height)
+        CGRect(
+            x: box.screenRect.minX - screenFrame.minX,
+            y: screenFrame.maxY - box.screenRect.maxY,
+            width: box.screenRect.width,
+            height: box.screenRect.height
+        )
     }
 
-    func updateDragSelection() {
-        guard let selRect = dragRect else {
-            draggedWordIDs = []
-            return
+    /// Word under a click, with a little slack around each box.
+    func word(at point: CGPoint) -> RecognizedWordBox? {
+        words.first { localRect(for: $0).insetBy(dx: -5, dy: -5).contains(point) }
+    }
+
+    /// A brush sample picks a word when it lands on the word itself; the vertical slack is kept small so
+    /// brushing along one line doesn't pull in the lines above and below.
+    private func brushHitRect(for box: RecognizedWordBox) -> CGRect {
+        let rect = localRect(for: box)
+        return rect.insetBy(dx: -2, dy: -min(4, rect.height * 0.25))
+    }
+
+    // MARK: Brush
+
+    var hasStrokes: Bool { !strokes.isEmpty }
+
+    var brushedWords: [RecognizedWordBox] {
+        words.filter { brushedWordIDs.contains($0.id) }
+    }
+
+    func continueStroke(to point: CGPoint) {
+        var newSamples: [CGPoint]
+        if isStroking, let last = strokes.last?.last {
+            let distance = hypot(point.x - last.x, point.y - last.y)
+            guard distance >= 1 else { return }
+            let steps = Int((distance / Self.sampleSpacing).rounded(.up))
+            newSamples = (1...steps).map { step in
+                let t = CGFloat(step) / CGFloat(steps)
+                return CGPoint(x: last.x + (point.x - last.x) * t, y: last.y + (point.y - last.y) * t)
+            }
+            strokes[strokes.count - 1].append(contentsOf: newSamples)
+        } else {
+            isStroking = true
+            newSamples = [point]
+            strokes.append(newSamples)
         }
-        var ids = Set<UUID>()
-        for box in words {
-            if localRect(for: box).intersects(selRect) {
+        markBrushedWords(touchedBy: newSamples)
+    }
+
+    func endStroke() {
+        isStroking = false
+    }
+
+    func clearStrokes() {
+        strokes = []
+        brushedWordIDs = []
+    }
+
+    private func markBrushedWords(touchedBy samples: [CGPoint]) {
+        guard !samples.isEmpty else { return }
+        var ids = brushedWordIDs
+        for box in words where !ids.contains(box.id) {
+            let hitRect = brushHitRect(for: box)
+            if samples.contains(where: { hitRect.contains($0) }) {
                 ids.insert(box.id)
             }
         }
-        draggedWordIDs = ids
+        if ids != brushedWordIDs {
+            brushedWordIDs = ids
+        }
     }
 
-    func selectedBoxesInOrder() -> [RecognizedWordBox] {
-        let picked = words.filter { draggedWordIDs.contains($0.id) }
-        guard !picked.isEmpty else { return [] }
-        let avgH = max(picked.map { $0.screenRect.height }.reduce(0, +) / CGFloat(picked.count), 14.0)
-        return picked.sorted { a, b in
-            if abs(a.screenRect.midY - b.screenRect.midY) > avgH * 0.55 {
-                return a.screenRect.midY > b.screenRect.midY
+    // MARK: Pointer & HUD
+
+    func pointerMoved(to point: CGPoint?) {
+        pointer = point
+        let id = point.flatMap { word(at: $0)?.id }
+        if id != hoveredWordID {
+            hoveredWordID = id
+        }
+    }
+
+    var hudText: String {
+        if isCommitting {
+            return "Reading the brushed text…"
+        }
+        let brushed = brushedWords
+        if !brushed.isEmpty {
+            let preview = TextCaptureService.phraseText(for: TextCaptureService.readingOrder(brushed))
+            let action = mode == .holdToBrush
+                ? "Release \(SettingsStore.shared.hotkey.displayTitle) to translate & save"
+                : "Release to translate & save"
+            return "\(action): \(preview)"
+        }
+        if words.isEmpty {
+            return isReadingText ? "Reading screen text…" : "No text found on this screen"
+        }
+        switch mode {
+        case .holdToBrush:
+            return "Keep holding \(SettingsStore.shared.hotkey.displayTitle) and brush over words — release to translate & save"
+        case .scan:
+            if let id = hoveredWordID, let hovered = words.first(where: { $0.id == id }) {
+                return "Click to look up “\(hovered.word)”, or brush across words to translate & save"
             }
-            return a.screenRect.minX < b.screenRect.minX
+            return "Click a word, or brush across a phrase or sentence to translate & save"
         }
-    }
-
-    var hudInstruction: String {
-        if !draggedWordIDs.isEmpty {
-            let preview = selectedBoxesInOrder().map(\.word).joined(separator: " ")
-            return "Release to look up: \(preview)"
-        }
-        if let hoveredID = hoveredWordID,
-           let hovered = words.first(where: { $0.id == hoveredID }) {
-            return "Click to look up: \(hovered.word)  •  Or drag across multiple words for a phrase"
-        }
-        return "Click a word or drag across a phrase / sentence (\(words.count) words detected)"
     }
 }
 
 struct ScreenOCROverlayView: View {
     @ObservedObject var vm: ScreenOCROverlayViewModel
-    var onSelectWords: ([RecognizedWordBox]) -> Void
+    /// A click (no drag) in `.scan` mode, in local overlay coordinates.
+    var onClick: (CGPoint) -> Void
+    /// A finished brush stroke in `.scan` mode. (`.holdToBrush` commits when the shortcut is released.)
+    var onCommitBrush: () -> Void
     var onCancel: () -> Void
+
+    private static let inkColor = Color(red: 1.0, green: 0.84, blue: 0.1)
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -83,97 +217,90 @@ struct ScreenOCROverlayView: View {
                 .resizable()
                 .frame(width: vm.screenFrame.width, height: vm.screenFrame.height)
 
-            Color.black.opacity(0.28)
+            // One Canvas draws the scrim, every word box, the ink and the brush tip, instead of one view per word.
+            Canvas { ctx, size in
+                ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.black.opacity(0.28)))
 
-            // Highlighted boxes for every recognized OCR word
-            ForEach(vm.words) { box in
-                let r = vm.localRect(for: box)
-                let w = max(r.width + 6, 16)
-                let h = max(r.height + 4, 16)
-                let isDragged = vm.draggedWordIDs.contains(box.id)
-                let isHovered = (vm.hoveredWordID == box.id) && vm.dragRect == nil
-
-                ZStack {
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(isDragged ? Color.accentColor.opacity(0.42) : (isHovered ? Color.accentColor.opacity(0.32) : Color.yellow.opacity(0.16)))
-                    RoundedRectangle(cornerRadius: 4)
-                        .stroke(isDragged || isHovered ? Color.accentColor : Color.yellow.opacity(0.75), lineWidth: (isDragged || isHovered) ? 2 : 1)
-                }
-                .frame(width: w, height: h)
-                .position(x: r.minX + r.width / 2.0, y: r.minY + r.height / 2.0)
-                .allowsHitTesting(false)
-            }
-
-            // Rubber-band drag selection rectangle
-            if let dragRect = vm.dragRect {
-                Rectangle()
-                    .fill(Color.accentColor.opacity(0.16))
-                    .overlay(
-                        Rectangle()
-                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
-                    )
-                    .frame(width: dragRect.width, height: dragRect.height)
-                    .position(x: dragRect.midX, y: dragRect.midY)
-                    .allowsHitTesting(false)
-            }
-
-            // Full-canvas transparent interaction layer supporting hover, single click, and drag-box phrase selection
-            Color.clear
-                .contentShape(Rectangle())
-                .onContinuousHover { phase in
-                    switch phase {
-                    case .active(let loc):
-                        if let hit = vm.words.first(where: { vm.localRect(for: $0).insetBy(dx: -4, dy: -4).contains(loc) }) {
-                            vm.hoveredWordID = hit.id
-                        } else {
-                            vm.hoveredWordID = nil
-                        }
-                    case .ended:
-                        vm.hoveredWordID = nil
+                for box in vm.words {
+                    let path = Path(roundedRect: vm.localRect(for: box).insetBy(dx: -3, dy: -2), cornerRadius: 4)
+                    let isBrushed = vm.brushedWordIDs.contains(box.id)
+                    let isHovered = vm.mode == .scan && box.id == vm.hoveredWordID
+                    if isBrushed || isHovered {
+                        ctx.fill(path, with: .color(Color.accentColor.opacity(isBrushed ? 0.42 : 0.32)))
+                        ctx.stroke(path, with: .color(.accentColor), lineWidth: 2)
+                    } else {
+                        ctx.fill(path, with: .color(Color.yellow.opacity(0.16)))
+                        ctx.stroke(path, with: .color(Color.yellow.opacity(0.75)), lineWidth: 1)
                     }
                 }
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            vm.dragStart = value.startLocation
-                            vm.dragCurrent = value.location
-                            vm.updateDragSelection()
+
+                let ink = StrokeStyle(lineWidth: ScreenOCROverlayViewModel.brushWidth, lineCap: .round, lineJoin: .round)
+                for stroke in vm.strokes {
+                    guard let first = stroke.first else { continue }
+                    var path = Path()
+                    path.addLines(stroke)
+                    // A zero-length segment so a single tap still leaves a round dot of ink
+                    if stroke.count == 1 { path.addLine(to: first) }
+                    ctx.stroke(path, with: .color(Self.inkColor.opacity(0.5)), style: ink)
+                }
+
+                if let tip = vm.pointer {
+                    let radius = ScreenOCROverlayViewModel.brushWidth / 2
+                    let circle = Path(ellipseIn: CGRect(x: tip.x - radius, y: tip.y - radius, width: radius * 2, height: radius * 2))
+                    ctx.fill(circle, with: .color(Self.inkColor.opacity(0.3)))
+                    ctx.stroke(circle, with: .color(.white.opacity(0.9)), lineWidth: 1.5)
+                }
+            }
+            .frame(width: vm.screenFrame.width, height: vm.screenFrame.height)
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let location):
+                    vm.pointerMoved(to: location)
+                    NSCursor.brush.set()
+                case .ended:
+                    vm.pointerMoved(to: nil)
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        vm.continueStroke(to: value.location)
+                        vm.pointerMoved(to: value.location)
+                    }
+                    .onEnded { value in
+                        vm.endStroke()
+                        guard vm.mode == .scan, !vm.isCommitting else { return }
+                        let moved = hypot(value.translation.width, value.translation.height)
+                        if moved < 8 {
+                            onClick(value.location)
+                        } else if !vm.brushedWordIDs.isEmpty {
+                            onCommitBrush()
+                        } else {
+                            vm.clearStrokes()
                         }
-                        .onEnded { value in
-                            let dx = abs(value.location.x - value.startLocation.x)
-                            let dy = abs(value.location.y - value.startLocation.y)
-                            if dx < 8 && dy < 8 {
-                                // Single click: look up word under cursor, or cancel if empty background clicked
-                                if let hit = vm.words.first(where: { vm.localRect(for: $0).insetBy(dx: -5, dy: -5).contains(value.location) }) {
-                                    onSelectWords([hit])
-                                } else {
-                                    onCancel()
-                                }
-                            } else {
-                                let selected = vm.selectedBoxesInOrder()
-                                if !selected.isEmpty {
-                                    onSelectWords(selected)
-                                }
-                            }
-                            vm.dragStart = nil
-                            vm.dragCurrent = nil
-                            vm.draggedWordIDs = []
-                        }
-                )
+                    }
+            )
 
             // Floating top HUD
             HStack(spacing: 12) {
-                Image(systemName: "text.viewfinder")
+                Image(systemName: "paintbrush.pointed.fill")
                     .foregroundColor(.accentColor)
-                Text(vm.hudInstruction)
+                if vm.isReadingText || vm.isCommitting {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Text(vm.hudText)
                     .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 720, alignment: .leading)
+                    .fixedSize(horizontal: true, vertical: false)
                 Button("Cancel (Esc)") {
                     onCancel()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .keyboardShortcut(.escape, modifiers: [])
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -184,4 +311,37 @@ struct ScreenOCROverlayView: View {
         }
         .frame(width: vm.screenFrame.width, height: vm.screenFrame.height)
     }
+}
+
+/// Hosts the overlay so the first click/drag lands even though the panel never activates the app,
+/// and shows the brush cursor over the whole screen.
+final class ScreenOverlayHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .brush)
+    }
+}
+
+extension NSCursor {
+    /// A paintbrush whose tip is the hot spot, outlined so it reads on light and dark content.
+    static let brush: NSCursor = {
+        let size = NSSize(width: 28, height: 28)
+        let config = NSImage.SymbolConfiguration(pointSize: 18, weight: .regular)
+        let base = NSImage(systemSymbolName: "paintbrush.pointed.fill", accessibilityDescription: "Brush")
+        guard let fill = base?.withSymbolConfiguration(config.applying(.init(paletteColors: [.white]))),
+              let outline = base?.withSymbolConfiguration(config.applying(.init(paletteColors: [.black]))) else {
+            return .crosshair
+        }
+        let origin = NSPoint(x: 3, y: 3)
+        let image = NSImage(size: size, flipped: false) { _ in
+            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                outline.draw(at: NSPoint(x: origin.x + dx, y: origin.y + dy), from: .zero, operation: .sourceOver, fraction: 0.85)
+            }
+            fill.draw(at: origin, from: .zero, operation: .sourceOver, fraction: 1)
+            return true
+        }
+        // The brush tip sits at the glyph's bottom-left corner; hot spots are measured from the top-left.
+        return NSCursor(image: image, hotSpot: NSPoint(x: origin.x + 1, y: size.height - origin.y - 1))
+    }()
 }
