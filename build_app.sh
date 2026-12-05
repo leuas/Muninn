@@ -6,11 +6,14 @@ BUNDLE_ID="com.muninn.app"
 BUILD_DIR="build"
 APP_BUNDLE="${BUILD_DIR}/${APP_NAME}.app"
 BIN_PATH="${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+VERSION="1.1.0"
 
-ARCH="$(uname -m)"
+# Build a universal binary (Apple Silicon + Intel) by default.
+# Override with e.g. ARCHS="arm64" ./build_app.sh for a faster single-arch build.
+ARCHS="${ARCHS:-arm64 x86_64}"
 SDK_PATH="$(xcrun --show-sdk-path)"
 
-echo "🔨 Compiling ${APP_NAME} for ${ARCH} (macOS 13+)..."
+echo "🔨 Compiling ${APP_NAME} for ${ARCHS} (macOS 13+)..."
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
@@ -34,24 +37,32 @@ if [[ ${#SWIFT_FILES[@]} -eq 0 ]]; then
     exit 1
 fi
 
-swiftc \
-    -O \
-    -swift-version 5 \
-    -parse-as-library \
-    -sdk "${SDK_PATH}" \
-    -target "${ARCH}-apple-macosx13.0" \
-    -framework AppKit \
-    -framework SwiftUI \
-    -framework Carbon \
-    -framework Vision \
-    -framework AVFoundation \
-    -framework NaturalLanguage \
-    -framework CoreServices \
-    -framework ScreenCaptureKit \
-    -framework Security \
-    -lsqlite3 \
-    "${SWIFT_FILES[@]}" \
-    -o "${BIN_PATH}"
+ARCH_BINARIES=()
+for ARCH in ${ARCHS}; do
+    ARCH_BIN="${BUILD_DIR}/${APP_NAME}-${ARCH}"
+    swiftc \
+        -O \
+        -swift-version 5 \
+        -parse-as-library \
+        -sdk "${SDK_PATH}" \
+        -target "${ARCH}-apple-macosx13.0" \
+        -framework AppKit \
+        -framework SwiftUI \
+        -framework Carbon \
+        -framework Vision \
+        -framework AVFoundation \
+        -framework NaturalLanguage \
+        -framework CoreServices \
+        -framework ScreenCaptureKit \
+        -framework Security \
+        -lsqlite3 \
+        "${SWIFT_FILES[@]}" \
+        -o "${ARCH_BIN}"
+    ARCH_BINARIES+=("${ARCH_BIN}")
+done
+
+lipo -create "${ARCH_BINARIES[@]}" -output "${BIN_PATH}"
+rm -f "${ARCH_BINARIES[@]}"
 
 chmod +x "${BIN_PATH}"
 
@@ -74,7 +85,7 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
