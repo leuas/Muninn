@@ -82,7 +82,7 @@ Grant these in **System Settings → Privacy & Security** (or directly via **Mun
 | :--- | :--- |
 | **`⌘D`** *(customizable)* | Look up the selected word or the word under your cursor. If no word is under the cursor, opens the full-screen clickable OCR overlay. |
 | **Hold `⌃⌥` + hold `D`** *(customizable)* | Brush: while `D` is held, the brush paints wherever the pointer moves. Let go of `D` to pause and move elsewhere, hold it again to add more. Release `⌃⌥` to add the brushed words to the current card (look-up mode: the screen stays dimmed, but the mouse and `Space` still reach your apps), then brush more frames if you like. |
-| **`Return`** *(look-up mode)* | Translate every brushed clip as one phrase and save one card with their screenshots stacked. |
+| **`Return`** *(look-up mode)* | Translate every brushed clip as one phrase and save one card with their screenshots stacked. While Muninn's own popup, Collection, or Settings window is in use, `Return` and `Esc` work there as usual and your clips are kept. |
 | **`⌘S`** *(in popup)* | Save the current word, context sentence, AI translation, and highlighted screenshot to your collection. |
 | **`Esc`** | Dismiss the popup, OCR overlay, or brush. In look-up mode, discard the clips. |
 | **Menu Bar Icon** | Quick manual lookup, trigger **Scan Full Screen**, open **Word Collection & Export**, or open **Settings**. |

@@ -67,6 +67,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.registerBrushHotkey(newConfig)
         }
 
+        // The Collection / Settings windows becoming active (or not) decides who gets Return/Esc in look-up mode
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateSessionKeys() }
+            }
+        }
+
         popupViewModel.onLayoutChange = { [weak self] expanded in
             DispatchQueue.main.async {
                 guard let self, let panel = self.lookupPanel, panel.isVisible else { return }
@@ -295,17 +302,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     //
     // After a brush the screen stays lightly dimmed (click-through, never focused, so a video player keeps the mouse
     // and Space) and a tray lists the clips. Brushing again adds clips — e.g. the rest of a sentence from the next
-    // subtitle frame. Enter translates every clip as one phrase and saves one card with the pictures stacked;
-    // Esc discards. Enter and Esc are taken system-wide only while the session is open.
+    // subtitle frame. Return translates every clip as one phrase and saves one card with the pictures stacked;
+    // Esc discards. Return and Esc are taken system-wide while the session is open, except while a Muninn window is
+    // in use (see `updateSessionKeys`).
 
     private var brushSession: BrushSession?
     private var sessionDimPanel: NSPanel?
     private var sessionTrayPanel: NSPanel?
+    private var sessionKeysRegistered = false
 
     private func addClip(_ captured: CapturedContext) {
         if brushSession == nil {
             brushSession = BrushSession(screenFrame: captured.screenFrame)
-            registerSessionKeys()
+            updateSessionKeys()
         }
         brushSession?.add(captured)
     }
@@ -329,14 +338,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func endSession() {
-        for slot in [GlobalHotkeyManager.Slot.sessionSave, .sessionSaveKeypad, .sessionCancel] {
-            hotkeyManager.unregister(slot)
-        }
         sessionDimPanel?.orderOut(nil)
         sessionTrayPanel?.orderOut(nil)
         sessionDimPanel = nil
         sessionTrayPanel = nil
         brushSession = nil
+        updateSessionKeys()
     }
 
     /// Esc: closes the brush in progress if there is one (the session stays), otherwise discards the session.
@@ -349,11 +356,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func registerSessionKeys() {
-        let save: () -> Void = { [weak self] in self?.saveSession() }
-        hotkeyManager.register(.sessionSave, config: .sessionReturn, onPress: save)
-        hotkeyManager.register(.sessionSaveKeypad, config: .sessionKeypadEnter, onPress: save)
-        hotkeyManager.register(.sessionCancel, config: .sessionEscape, onPress: { [weak self] in self?.escapePressed() })
+    /// Return/Esc belong to the session only while it is open and no Muninn window is in use: the lookup popup is
+    /// showing, or the Collection or Settings window is the active one. In those, the keys work as usual — Return
+    /// looks up what you typed, Esc closes the popup — and the session keeps its clips. Call whenever any of that
+    /// changes.
+    private func updateSessionKeys() {
+        let muninnWindowInUse = (lookupPanel?.isVisible ?? false)
+            || collectionWindow?.isKeyWindow == true
+            || settingsWindow?.isKeyWindow == true
+        let wanted = brushSession != nil && !muninnWindowInUse
+        guard wanted != sessionKeysRegistered else { return }
+        sessionKeysRegistered = wanted
+
+        if wanted {
+            let save: () -> Void = { [weak self] in self?.saveSession() }
+            hotkeyManager.register(.sessionSave, config: .sessionReturn, onPress: save)
+            hotkeyManager.register(.sessionSaveKeypad, config: .sessionKeypadEnter, onPress: save)
+            hotkeyManager.register(.sessionCancel, config: .sessionEscape, onPress: { [weak self] in self?.escapePressed() })
+        } else {
+            for slot in [GlobalHotkeyManager.Slot.sessionSave, .sessionSaveKeypad, .sessionCancel] {
+                hotkeyManager.unregister(slot)
+            }
+        }
     }
 
     private func hideSessionChrome() {
@@ -632,6 +656,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.makeKeyAndOrderFront(nil)
 
         installOutsideClickMonitor()
+        updateSessionKeys()
     }
 
     private func positionPanel(_ panel: NSPanel, near point: NSPoint, expanded: Bool) {
@@ -664,6 +689,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSEvent.removeMonitor(monitor)
             outsideClickMonitor = nil
         }
+        updateSessionKeys()
     }
 
     private func installOutsideClickMonitor() {
