@@ -3,6 +3,10 @@ import SwiftUI
 
 final class ScreenOCROverlayViewModel: ObservableObject {
     @Published var hoveredWordID: UUID?
+    @Published var dragStart: CGPoint?
+    @Published var dragCurrent: CGPoint?
+    @Published var draggedWordIDs: Set<UUID> = []
+
     let words: [RecognizedWordBox]
     let backgroundImage: NSImage
     let screenFrame: CGRect
@@ -12,69 +16,158 @@ final class ScreenOCROverlayViewModel: ObservableObject {
         self.backgroundImage = NSImage(cgImage: cgImage, size: screenFrame.size)
         self.screenFrame = screenFrame
     }
+
+    var dragRect: CGRect? {
+        guard let s = dragStart, let c = dragCurrent else { return nil }
+        let x = min(s.x, c.x)
+        let y = min(s.y, c.y)
+        let w = abs(c.x - s.x)
+        let h = abs(c.y - s.y)
+        guard w > 8 || h > 8 else { return nil }
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    func localRect(for box: RecognizedWordBox) -> CGRect {
+        let localX = box.screenRect.minX - screenFrame.minX
+        let localY = screenFrame.maxY - box.screenRect.maxY
+        return CGRect(x: localX, y: localY, width: box.screenRect.width, height: box.screenRect.height)
+    }
+
+    func updateDragSelection() {
+        guard let selRect = dragRect else {
+            draggedWordIDs = []
+            return
+        }
+        var ids = Set<UUID>()
+        for box in words {
+            if localRect(for: box).intersects(selRect) {
+                ids.insert(box.id)
+            }
+        }
+        draggedWordIDs = ids
+    }
+
+    func selectedBoxesInOrder() -> [RecognizedWordBox] {
+        let picked = words.filter { draggedWordIDs.contains($0.id) }
+        guard !picked.isEmpty else { return [] }
+        let avgH = max(picked.map { $0.screenRect.height }.reduce(0, +) / CGFloat(picked.count), 14.0)
+        return picked.sorted { a, b in
+            if abs(a.screenRect.midY - b.screenRect.midY) > avgH * 0.55 {
+                return a.screenRect.midY > b.screenRect.midY
+            }
+            return a.screenRect.minX < b.screenRect.minX
+        }
+    }
+
+    var hudInstruction: String {
+        if !draggedWordIDs.isEmpty {
+            let preview = selectedBoxesInOrder().map(\.word).joined(separator: " ")
+            return "Release to look up: \(preview)"
+        }
+        if let hoveredID = hoveredWordID,
+           let hovered = words.first(where: { $0.id == hoveredID }) {
+            return "Click to look up: \(hovered.word)  •  Or drag across multiple words for a phrase"
+        }
+        return "Click a word or drag across a phrase / sentence (\(words.count) words detected)"
+    }
 }
 
 struct ScreenOCROverlayView: View {
     @ObservedObject var vm: ScreenOCROverlayViewModel
-    var onSelectWord: (RecognizedWordBox) -> Void
+    var onSelectWords: ([RecognizedWordBox]) -> Void
     var onCancel: () -> Void
 
     var body: some View {
         ZStack(alignment: .top) {
-            // Frozen screenshot background
             Image(nsImage: vm.backgroundImage)
                 .resizable()
                 .frame(width: vm.screenFrame.width, height: vm.screenFrame.height)
 
-            // Subtle dark scrim so detected word boxes stand out clearly
             Color.black.opacity(0.28)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    onCancel()
-                }
 
-            // Clickable word boxes mapped from AppKit bottom-left coordinates to SwiftUI top-left coordinates
+            // Highlighted boxes for every recognized OCR word
             ForEach(vm.words) { box in
-                let localX = box.screenRect.minX - vm.screenFrame.minX
-                let localY = vm.screenFrame.maxY - box.screenRect.maxY
-                let w = max(box.screenRect.width + 6, 16)
-                let h = max(box.screenRect.height + 4, 16)
-                let isHovered = (vm.hoveredWordID == box.id)
+                let r = vm.localRect(for: box)
+                let w = max(r.width + 6, 16)
+                let h = max(r.height + 4, 16)
+                let isDragged = vm.draggedWordIDs.contains(box.id)
+                let isHovered = (vm.hoveredWordID == box.id) && vm.dragRect == nil
 
                 ZStack {
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(isHovered ? Color.accentColor.opacity(0.35) : Color.yellow.opacity(0.16))
+                        .fill(isDragged ? Color.accentColor.opacity(0.42) : (isHovered ? Color.accentColor.opacity(0.32) : Color.yellow.opacity(0.16)))
                     RoundedRectangle(cornerRadius: 4)
-                        .stroke(isHovered ? Color.accentColor : Color.yellow.opacity(0.75), lineWidth: isHovered ? 2 : 1)
+                        .stroke(isDragged || isHovered ? Color.accentColor : Color.yellow.opacity(0.75), lineWidth: (isDragged || isHovered) ? 2 : 1)
                 }
                 .frame(width: w, height: h)
-                .position(x: localX + box.screenRect.width / 2.0, y: localY + box.screenRect.height / 2.0)
-                .onHover { hovering in
-                    if hovering {
-                        vm.hoveredWordID = box.id
-                        NSCursor.pointingHand.push()
-                    } else {
-                        if vm.hoveredWordID == box.id { vm.hoveredWordID = nil }
-                        NSCursor.pop()
-                    }
-                }
-                .onTapGesture {
-                    onSelectWord(box)
-                }
+                .position(x: r.minX + r.width / 2.0, y: r.minY + r.height / 2.0)
+                .allowsHitTesting(false)
             }
 
-            // Floating top instruction HUD
+            // Rubber-band drag selection rectangle
+            if let dragRect = vm.dragRect {
+                Rectangle()
+                    .fill(Color.accentColor.opacity(0.16))
+                    .overlay(
+                        Rectangle()
+                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
+                    )
+                    .frame(width: dragRect.width, height: dragRect.height)
+                    .position(x: dragRect.midX, y: dragRect.midY)
+                    .allowsHitTesting(false)
+            }
+
+            // Full-canvas transparent interaction layer supporting hover, single click, and drag-box phrase selection
+            Color.clear
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let loc):
+                        if let hit = vm.words.first(where: { vm.localRect(for: $0).insetBy(dx: -4, dy: -4).contains(loc) }) {
+                            vm.hoveredWordID = hit.id
+                        } else {
+                            vm.hoveredWordID = nil
+                        }
+                    case .ended:
+                        vm.hoveredWordID = nil
+                    }
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            vm.dragStart = value.startLocation
+                            vm.dragCurrent = value.location
+                            vm.updateDragSelection()
+                        }
+                        .onEnded { value in
+                            let dx = abs(value.location.x - value.startLocation.x)
+                            let dy = abs(value.location.y - value.startLocation.y)
+                            if dx < 8 && dy < 8 {
+                                // Single click: look up word under cursor, or cancel if empty background clicked
+                                if let hit = vm.words.first(where: { vm.localRect(for: $0).insetBy(dx: -5, dy: -5).contains(value.location) }) {
+                                    onSelectWords([hit])
+                                } else {
+                                    onCancel()
+                                }
+                            } else {
+                                let selected = vm.selectedBoxesInOrder()
+                                if !selected.isEmpty {
+                                    onSelectWords(selected)
+                                }
+                            }
+                            vm.dragStart = nil
+                            vm.dragCurrent = nil
+                            vm.draggedWordIDs = []
+                        }
+                )
+
+            // Floating top HUD
             HStack(spacing: 12) {
                 Image(systemName: "text.viewfinder")
                     .foregroundColor(.accentColor)
-                if let hoveredID = vm.hoveredWordID,
-                   let hovered = vm.words.first(where: { $0.id == hoveredID }) {
-                    Text("Click to look up: \(hovered.word)")
-                        .font(.system(size: 13, weight: .semibold))
-                } else {
-                    Text("Click any highlighted word to look up (\(vm.words.count) words detected)")
-                        .font(.system(size: 13, weight: .medium))
-                }
+                Text(vm.hudInstruction)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
                 Button("Cancel (Esc)") {
                     onCancel()
                 }

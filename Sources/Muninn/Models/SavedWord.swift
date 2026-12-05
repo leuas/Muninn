@@ -1,5 +1,14 @@
 import Foundation
 
+struct NormalizedCropRect: Codable, Equatable, Hashable {
+    var left: Double
+    var right: Double
+    var top: Double
+    var bottom: Double
+
+    static let full = NormalizedCropRect(left: 0.0, right: 1.0, top: 0.0, bottom: 1.0)
+}
+
 struct SavedWord: Identifiable, Codable, Equatable, Hashable {
     let id: UUID
     var word: String
@@ -13,6 +22,8 @@ struct SavedWord: Identifiable, Codable, Equatable, Hashable {
     var tags: [String]
     var sourceApp: String
     var screenshotFilename: String?
+    var originalScreenshotFilename: String?
+    var screenshotCropRect: NormalizedCropRect?
     var createdAt: Date
     var exportedToAnki: Bool
 
@@ -29,6 +40,8 @@ struct SavedWord: Identifiable, Codable, Equatable, Hashable {
         tags: [String] = ["lookupper"],
         sourceApp: String = "",
         screenshotFilename: String? = nil,
+        originalScreenshotFilename: String? = nil,
+        screenshotCropRect: NormalizedCropRect? = nil,
         createdAt: Date = Date(),
         exportedToAnki: Bool = false
     ) {
@@ -44,6 +57,8 @@ struct SavedWord: Identifiable, Codable, Equatable, Hashable {
         self.tags = tags
         self.sourceApp = sourceApp
         self.screenshotFilename = screenshotFilename
+        self.originalScreenshotFilename = originalScreenshotFilename
+        self.screenshotCropRect = screenshotCropRect
         self.createdAt = createdAt
         self.exportedToAnki = exportedToAnki
     }

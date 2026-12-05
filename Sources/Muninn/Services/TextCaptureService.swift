@@ -26,12 +26,40 @@ struct CapturedContext {
     let contextSentence: String
     let sourceApp: String
     let screenshotPNGData: Data?
+    let originalScreenshotPNGData: Data?
+    let initialCropRect: NormalizedCropRect?
     let cursorLocation: NSPoint
     let usedOCR: Bool
-    /// Populated when no word is directly under the cursor so the user can click any word on screen
+    /// Populated when no word is directly under the cursor so the user can click or drag across words on screen
     let screenOCRWords: [RecognizedWordBox]
     let fullScreenImage: CGImage?
     let screenFrame: CGRect
+
+    init(
+        word: String,
+        contextSentence: String,
+        sourceApp: String,
+        screenshotPNGData: Data?,
+        originalScreenshotPNGData: Data? = nil,
+        initialCropRect: NormalizedCropRect? = nil,
+        cursorLocation: NSPoint,
+        usedOCR: Bool,
+        screenOCRWords: [RecognizedWordBox],
+        fullScreenImage: CGImage?,
+        screenFrame: CGRect
+    ) {
+        self.word = word
+        self.contextSentence = contextSentence
+        self.sourceApp = sourceApp
+        self.screenshotPNGData = screenshotPNGData
+        self.originalScreenshotPNGData = originalScreenshotPNGData
+        self.initialCropRect = initialCropRect
+        self.cursorLocation = cursorLocation
+        self.usedOCR = usedOCR
+        self.screenOCRWords = screenOCRWords
+        self.fullScreenImage = fullScreenImage
+        self.screenFrame = screenFrame
+    }
 }
 
 final class TextCaptureService {
@@ -149,7 +177,7 @@ final class TextCaptureService {
 
         // 2. FAST CURSOR OCR: Capture full screen width x 480pt band around cursor so wide paragraphs & line-wrapped words (e.g. "bar-" + "coded") are never clipped at the left edge
         if mode == .ocrOnly || mode == .auto {
-            let stripH: CGFloat = min(480, screenFrame.height)
+            let stripH: CGFloat = min(640, screenFrame.height)
             let stripFrame = CGRect(
                 x: screenFrame.minX,
                 y: max(screenFrame.minY, min(screenFrame.maxY - stripH, cursor.y - stripH / 2.0)),
@@ -162,21 +190,24 @@ final class TextCaptureService {
                 let stripWords = await recognizeWords(in: ocrStripImg, regionFrame: stripFrame, fastMode: false)
                 if let hit = findWordUnderCursor(cursor: cursor, in: stripWords, maxDistance: 18.0) {
                     let fullContext = buildSurroundingContext(around: hit, in: stripWords)
-                    let smartRect = computeSmartCropRect(around: hit, in: stripWords, boundsFrame: stripFrame)
-                    let pngData = includeScreenshot
-                        ? cropRectPNG(
+                    var highlights = [hit.screenRect]
+                    if let sec = hit.secondaryRect { highlights.append(sec) }
+                    let bundle = includeScreenshot
+                        ? buildScreenshotBundle(
                             from: stripImg,
-                            screenFrame: stripFrame,
-                            cropCocoaRect: smartRect,
-                            highlightRect: hit.screenRect,
-                            secondaryHighlightRect: hit.secondaryRect
+                            imageFrame: stripFrame,
+                            targetBoxes: [hit],
+                            allWords: stripWords,
+                            highlightRects: highlights
                         )
                         : nil
                     return CapturedContext(
                         word: hit.word,
                         contextSentence: fullContext,
                         sourceApp: frontApp,
-                        screenshotPNGData: pngData,
+                        screenshotPNGData: bundle?.croppedPNG,
+                        originalScreenshotPNGData: bundle?.originalPNG,
+                        initialCropRect: bundle?.cropRect,
                         cursorLocation: cursor,
                         usedOCR: true,
                         screenOCRWords: stripWords,
@@ -288,10 +319,21 @@ final class TextCaptureService {
         highlightRect: CGRect? = nil,
         secondaryHighlightRect: CGRect? = nil
     ) -> Data? {
+        var rects: [CGRect] = []
+        if let h = highlightRect { rects.append(h) }
+        if let s = secondaryHighlightRect { rects.append(s) }
+        return cropRectPNG(from: fullImage, screenFrame: screenFrame, cropCocoaRect: cropCocoaRect, highlightRects: rects)
+    }
+
+    func cropRectPNG(
+        from fullImage: CGImage,
+        screenFrame: CGRect,
+        cropCocoaRect: CGRect,
+        highlightRects: [CGRect]
+    ) -> Data? {
         let scaleX = CGFloat(fullImage.width) / max(screenFrame.width, 1)
         let scaleY = CGFloat(fullImage.height) / max(screenFrame.height, 1)
 
-        // CGImage.cropping uses top-left origin in pixels
         let pxX = (cropCocoaRect.minX - screenFrame.minX) * scaleX
         let pxY = (screenFrame.maxY - cropCocoaRect.maxY) * scaleY
         let pxW = cropCocoaRect.width * scaleX
@@ -305,7 +347,7 @@ final class TextCaptureService {
         )
 
         guard let cropped = fullImage.cropping(to: pixelCropRect) else { return nil }
-        return encodeHighlightedPNG(image: cropped, imageFrame: cropCocoaRect, highlightRect: highlightRect, secondaryHighlightRect: secondaryHighlightRect)
+        return encodeHighlightedPNG(image: cropped, imageFrame: cropCocoaRect, highlightRects: highlightRects)
     }
 
     /// Returns the horizontal column bounds (minX...maxX) of the paragraph containing `target`, filtering out sidebars.
@@ -408,10 +450,148 @@ final class TextCaptureService {
         return joined.isEmpty ? target.sentence : joined
     }
 
+    struct ScreenshotBundle {
+        let croppedPNG: Data
+        let originalPNG: Data
+        let cropRect: NormalizedCropRect
+    }
+
+    /// Produces a wide ~1120x640 highlighted canvas (`originalPNG`) AND the smart tight cropped card image (`croppedPNG`)
+    /// along with its normalized `cropRect` inside the wide canvas so the Crop editor starts zoomed-in and can zoom out freely.
+    func buildScreenshotBundle(
+        from fullImage: CGImage,
+        imageFrame: CGRect,
+        targetBoxes: [RecognizedWordBox],
+        allWords: [RecognizedWordBox],
+        highlightRects: [CGRect]
+    ) -> ScreenshotBundle? {
+        guard let first = targetBoxes.first else { return nil }
+        var unionTarget = first.screenRect
+        for b in targetBoxes {
+            unionTarget = unionTarget.union(b.screenRect)
+            if let sec = b.secondaryRect { unionTarget = unionTarget.union(sec) }
+        }
+
+        // 1. Tight smart crop rect around the paragraph / phrase
+        var tightRect = computeSmartCropRect(around: first, in: allWords, boundsFrame: imageFrame)
+        if targetBoxes.count > 1 {
+            let expandedTarget = unionTarget.insetBy(dx: -26, dy: -22)
+            tightRect = tightRect.union(expandedTarget).intersection(imageFrame)
+        }
+
+        // 2. Wide non-destructive canvas (~1120x640) centered on tightRect for future zoom-out / re-cropping
+        let wideW = min(max(tightRect.width + 360, 1080), imageFrame.width)
+        let wideH = min(max(tightRect.height + 280, 560), imageFrame.height)
+        let wideX = max(imageFrame.minX, min(imageFrame.maxX - wideW, tightRect.midX - wideW / 2.0))
+        let wideY = max(imageFrame.minY, min(imageFrame.maxY - wideH, tightRect.midY - wideH / 2.0))
+        let wideRect = CGRect(x: wideX, y: wideY, width: wideW, height: wideH)
+
+        // Ensure tightRect stays inside wideRect
+        let clampedTight = tightRect.intersection(wideRect)
+        guard !clampedTight.isNull, clampedTight.width > 8, clampedTight.height > 8 else { return nil }
+
+        guard let origPNG = cropRectPNG(
+            from: fullImage,
+            screenFrame: imageFrame,
+            cropCocoaRect: wideRect,
+            highlightRects: highlightRects
+        ),
+        let croppedPNG = cropRectPNG(
+            from: fullImage,
+            screenFrame: imageFrame,
+            cropCocoaRect: clampedTight,
+            highlightRects: highlightRects
+        ) else {
+            return nil
+        }
+
+        // Compute normalized top-left origin crop rect inside wideRect (matches CGImage / SwiftUI top-left coordinates)
+        let normLeft = Double((clampedTight.minX - wideRect.minX) / max(wideRect.width, 1))
+        let normRight = Double((clampedTight.maxX - wideRect.minX) / max(wideRect.width, 1))
+        let normTop = Double((wideRect.maxY - clampedTight.maxY) / max(wideRect.height, 1))
+        let normBottom = Double((wideRect.maxY - clampedTight.minY) / max(wideRect.height, 1))
+
+        let cropRect = NormalizedCropRect(
+            left: max(0.0, min(0.95, normLeft)),
+            right: max(0.05, min(1.0, normRight)),
+            top: max(0.0, min(0.95, normTop)),
+            bottom: max(0.05, min(1.0, normBottom))
+        )
+        return ScreenshotBundle(croppedPNG: croppedPNG, originalPNG: origPNG, cropRect: cropRect)
+    }
+
+    /// Builds a CapturedContext from one or more words selected on the Full-Screen OCR overlay (single click or drag-box phrase).
+    func captureSelectionFromOverlay(
+        selectedBoxes: [RecognizedWordBox],
+        allWords: [RecognizedWordBox],
+        fullImage: CGImage,
+        screenFrame: CGRect,
+        sourceApp: String,
+        includeScreenshot: Bool
+    ) -> CapturedContext? {
+        guard !selectedBoxes.isEmpty else { return nil }
+
+        // Order selected words naturally in reading order (top-to-bottom by line, left-to-right within line)
+        let avgHeight = max(selectedBoxes.map { $0.screenRect.height }.reduce(0, +) / CGFloat(selectedBoxes.count), 14.0)
+        let ordered = selectedBoxes.sorted { a, b in
+            if abs(a.screenRect.midY - b.screenRect.midY) > avgHeight * 0.55 {
+                return a.screenRect.midY > b.screenRect.midY // AppKit Y increases upward
+            }
+            return a.screenRect.minX < b.screenRect.minX
+        }
+
+        // Deduplicate stitched hyphen words if user dragged over both halves ("bar-" + "coded")
+        var phraseParts: [String] = []
+        var prevWord: String? = nil
+        for b in ordered {
+            if b.word == prevWord && b.secondaryRect != nil { continue }
+            phraseParts.append(b.word)
+            prevWord = b.word
+        }
+        let phrase = phraseParts.joined(separator: " ")
+
+        var highlights: [CGRect] = []
+        var unionRect = ordered[0].screenRect
+        for b in ordered {
+            highlights.append(b.screenRect)
+            unionRect = unionRect.union(b.screenRect)
+            if let sec = b.secondaryRect {
+                highlights.append(sec)
+                unionRect = unionRect.union(sec)
+            }
+        }
+
+        let fullContext = buildSurroundingContext(around: ordered[0], in: allWords)
+        let anchorPoint = NSPoint(x: unionRect.midX, y: unionRect.midY)
+        let bundle = includeScreenshot
+            ? buildScreenshotBundle(
+                from: fullImage,
+                imageFrame: screenFrame,
+                targetBoxes: ordered,
+                allWords: allWords,
+                highlightRects: highlights
+            )
+            : nil
+
+        return CapturedContext(
+            word: phrase,
+            contextSentence: fullContext,
+            sourceApp: sourceApp,
+            screenshotPNGData: bundle?.croppedPNG,
+            originalScreenshotPNGData: bundle?.originalPNG,
+            initialCropRect: bundle?.cropRect,
+            cursorLocation: anchorPoint,
+            usedOCR: true,
+            screenOCRWords: allWords,
+            fullScreenImage: fullImage,
+            screenFrame: screenFrame
+        )
+    }
+
     // MARK: - Highlighted Screenshot Rendering
 
-    private func encodeHighlightedPNG(image: CGImage, imageFrame: CGRect, highlightRect: CGRect?, secondaryHighlightRect: CGRect? = nil) -> Data? {
-        guard let highlightRect else {
+    private func encodeHighlightedPNG(image: CGImage, imageFrame: CGRect, highlightRects: [CGRect]) -> Data? {
+        guard !highlightRects.isEmpty else {
             return encodePNG(image)
         }
 
@@ -439,10 +619,7 @@ final class TextCaptureService {
         let padX = 5.0 * scaleX
         let padY = 3.0 * scaleY
 
-        var rectsToDraw: [CGRect] = [highlightRect]
-        if let secondaryHighlightRect {
-            rectsToDraw.append(secondaryHighlightRect)
-        }
+        let rectsToDraw = highlightRects
 
         for targetRect in rectsToDraw {
             let boxRect = CGRect(
@@ -908,10 +1085,11 @@ final class TextCaptureService {
         let cleaned = trimmed
             .trimmingCharacters(in: punctuation.union(.whitespacesAndNewlines))
             .trimmingCharacters(in: CharacterSet(charactersIn: "-\u{2010}\u{2011}\u{00AD}"))
-        let words = cleaned.split(separator: " ")
-        if words.count > 4 {
-            return String(words.first ?? "")
+        // Support single words, idioms/phrases ("bite the bullet"), and whole sentences (up to 240 chars)
+        let collapsed = cleaned.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        if collapsed.count > 240 {
+            return String(collapsed.prefix(240)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return cleaned
+        return collapsed
     }
 }

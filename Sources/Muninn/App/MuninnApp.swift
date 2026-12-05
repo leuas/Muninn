@@ -223,32 +223,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let host = NSHostingView(
             rootView: ScreenOCROverlayView(
                 vm: overlayVM,
-                onSelectWord: { [weak self] box in
+                onSelectWords: { [weak self] selectedBoxes in
                     guard let self else { return }
                     self.hideOCROverlay()
-                    let clickPoint = NSPoint(x: box.screenRect.midX, y: box.screenRect.midY)
-                    let fullContext = TextCaptureService.shared.buildSurroundingContext(around: box, in: words)
-                    let shotPNG = SettingsStore.shared.captureScreenshotOnLookup
-                        ? TextCaptureService.shared.cropPNG(
-                            from: fullImage,
-                            screenFrame: screenFrame,
-                            around: clickPoint,
-                            highlightRect: box.screenRect
-                        )
-                        : nil
-                    let ctx = CapturedContext(
-                        word: box.word,
-                        contextSentence: fullContext,
+                    guard let ctx = TextCaptureService.shared.captureSelectionFromOverlay(
+                        selectedBoxes: selectedBoxes,
+                        allWords: words,
+                        fullImage: fullImage,
+                        screenFrame: screenFrame,
                         sourceApp: sourceApp,
-                        screenshotPNGData: shotPNG,
-                        cursorLocation: clickPoint,
-                        usedOCR: true,
-                        screenOCRWords: words,
-                        fullScreenImage: fullImage,
-                        screenFrame: screenFrame
-                    )
+                        includeScreenshot: SettingsStore.shared.captureScreenshotOnLookup
+                    ) else { return }
                     self.popupViewModel.performLookup(captured: ctx)
-                    self.showLookupPanel(near: clickPoint, expanded: true)
+                    self.showLookupPanel(near: ctx.cursorLocation, expanded: true)
                 },
                 onCancel: { [weak self] in
                     self?.hideOCROverlay()

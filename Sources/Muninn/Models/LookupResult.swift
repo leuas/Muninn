@@ -20,6 +20,8 @@ struct LookupResult: Equatable {
     let contextSentence: String
     let sourceApp: String
     let screenshotPNGData: Data?
+    let originalScreenshotPNGData: Data?
+    let initialCropRect: NormalizedCropRect?
 
     init(
         queryWord: String,
@@ -32,7 +34,9 @@ struct LookupResult: Equatable {
         sourceName: String,
         contextSentence: String,
         sourceApp: String,
-        screenshotPNGData: Data?
+        screenshotPNGData: Data?,
+        originalScreenshotPNGData: Data? = nil,
+        initialCropRect: NormalizedCropRect? = nil
     ) {
         self.queryWord = queryWord
         self.lemma = lemma
@@ -45,6 +49,8 @@ struct LookupResult: Equatable {
         self.contextSentence = contextSentence
         self.sourceApp = sourceApp
         self.screenshotPNGData = screenshotPNGData
+        self.originalScreenshotPNGData = originalScreenshotPNGData
+        self.initialCropRect = initialCropRect
     }
 
     var primaryPartOfSpeech: String {
@@ -77,7 +83,7 @@ struct LookupResult: Equatable {
         return meanings.flatMap { $0.examples }.first ?? ""
     }
 
-    func toSavedWord(screenshotFilename: String? = nil) -> SavedWord {
+    func toSavedWord(screenshotFilename: String? = nil, originalScreenshotFilename: String? = nil) -> SavedWord {
         SavedWord(
             word: queryWord,
             lemma: lemma,
@@ -90,6 +96,8 @@ struct LookupResult: Equatable {
             tags: defaultTags,
             sourceApp: sourceApp,
             screenshotFilename: screenshotFilename,
+            originalScreenshotFilename: originalScreenshotFilename,
+            screenshotCropRect: initialCropRect,
             createdAt: Date(),
             exportedToAnki: false
         )

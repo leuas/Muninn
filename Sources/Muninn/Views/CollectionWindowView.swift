@@ -1,5 +1,7 @@
 import AppKit
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum WordFilter: String, CaseIterable, Identifiable {
     case all = "All"
@@ -26,9 +28,41 @@ final class CollectionViewModel: ObservableObject {
     @Published var editorDraft: SavedWord?
     @Published var showExportSheet: Bool = false
     @Published var showAddManualSheet: Bool = false
+    @Published var showCropSheet: Bool = false
     @Published var manualWordText: String = ""
+    @Published var screenshotNotice: String?
 
     let exportVM = ExportSheetViewModel()
+    let cropVM = ScreenshotCropViewModel()
+
+    func openCropSheet(for word: SavedWord) {
+        let canvasImage = WordStore.shared.originalScreenshotImage(for: word) ?? WordStore.shared.screenshotImage(for: word)
+        guard let canvasImage else { return }
+        let initialCrop = word.originalScreenshotFilename != nil ? (word.screenshotCropRect ?? .full) : .full
+        cropVM.load(image: canvasImage, wordID: word.id, initialRect: initialCrop)
+        showCropSheet = true
+    }
+
+    func applyCroppedScreenshot(_ pngData: Data, cropRect: NormalizedCropRect, for wordID: UUID) {
+        if let updated = WordStore.shared.applyNonDestructiveCrop(for: wordID, croppedPNGData: pngData, cropRect: cropRect) {
+            editorDraft = updated
+            screenshotNotice = nil
+        }
+    }
+
+    func applyNewScreenshotData(_ pngData: Data, for wordID: UUID) {
+        if let updated = WordStore.shared.replaceScreenshot(for: wordID, with: pngData) {
+            editorDraft = updated
+            screenshotNotice = nil
+        }
+    }
+
+    func removeScreenshot(for wordID: UUID) {
+        if let updated = WordStore.shared.removeScreenshot(for: wordID) {
+            editorDraft = updated
+            screenshotNotice = nil
+        }
+    }
 
     func saveDraft(_ updated: SavedWord) {
         WordStore.shared.update(updated)
@@ -237,6 +271,20 @@ struct CollectionWindowView: View {
             .padding(20)
             .frame(width: 340)
         }
+        .sheet(isPresented: $vm.showCropSheet) {
+            ScreenshotCropSheetView(
+                cropVM: vm.cropVM,
+                onApply: { pngData, cropRect in
+                    if let wordID = vm.cropVM.wordID {
+                        vm.applyCroppedScreenshot(pngData, cropRect: cropRect, for: wordID)
+                    }
+                    vm.showCropSheet = false
+                },
+                onCancel: {
+                    vm.showCropSheet = false
+                }
+            )
+        }
         .frame(minWidth: 820, minHeight: 580)
     }
 
@@ -291,11 +339,56 @@ private struct WordEditorDetailView: View {
                         }
                     }
 
-                    if let image = WordStore.shared.screenshotImage(for: draft) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Captured Screenshot (Highlighted Word)")
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text("Captured Screenshot")
                                 .font(.caption.weight(.semibold))
                                 .foregroundColor(.secondary)
+                            Spacer()
+                            if WordStore.shared.screenshotImage(for: draft) != nil {
+                                Button {
+                                    vm.openCropSheet(for: draft)
+                                } label: {
+                                    Label("Crop", systemImage: "crop")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            Button {
+                                pickReplacementImage(for: draft.id)
+                            } label: {
+                                Label("Replace…", systemImage: "photo")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button {
+                                pasteImageFromClipboard(for: draft.id)
+                            } label: {
+                                Label("Paste", systemImage: "doc.on.clipboard")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            if WordStore.shared.screenshotImage(for: draft) != nil {
+                                Button(role: .destructive) {
+                                    vm.removeScreenshot(for: draft.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("Remove screenshot")
+                            }
+                        }
+
+                        if let notice = vm.screenshotNotice {
+                            Text(notice)
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        }
+
+                        if let image = WordStore.shared.screenshotImage(for: draft) {
                             Image(nsImage: image)
                                 .resizable()
                                 .scaledToFit()
@@ -356,5 +449,269 @@ private struct WordEditorDetailView: View {
                         .stroke(Color.primary.opacity(0.15), lineWidth: 1)
                 )
         }
+    }
+
+    private func pickReplacementImage(for wordID: UUID) {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Replacement Screenshot"
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK,
+              let url = panel.url,
+              let nsImage = NSImage(contentsOf: url),
+              let pngData = encodeImageAsPNG(nsImage) else {
+            return
+        }
+        vm.applyNewScreenshotData(pngData, for: wordID)
+    }
+
+    private func pasteImageFromClipboard(for wordID: UUID) {
+        let pb = NSPasteboard.general
+        if let nsImage = NSImage(pasteboard: pb), let pngData = encodeImageAsPNG(nsImage) {
+            vm.applyNewScreenshotData(pngData, for: wordID)
+            return
+        }
+        if let tiff = pb.data(forType: .tiff),
+           let nsImage = NSImage(data: tiff),
+           let pngData = encodeImageAsPNG(nsImage) {
+            vm.applyNewScreenshotData(pngData, for: wordID)
+            return
+        }
+        vm.screenshotNotice = "No image found on the clipboard."
+    }
+
+    private func encodeImageAsPNG(_ image: NSImage) -> Data? {
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return nil
+        }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+}
+
+final class ScreenshotCropViewModel: ObservableObject {
+    @Published var sourceImage: NSImage?
+    @Published var wordID: UUID?
+    /// Normalized crop edges in [0, 1] relative to the image
+    @Published var left: Double = 0.0
+    @Published var right: Double = 1.0
+    @Published var top: Double = 0.0
+    @Published var bottom: Double = 1.0
+
+    private var initialRect: NormalizedCropRect = .full
+
+    func load(image: NSImage, wordID: UUID, initialRect: NormalizedCropRect = .full) {
+        self.sourceImage = image
+        self.wordID = wordID
+        self.initialRect = initialRect
+        self.left = initialRect.left
+        self.right = initialRect.right
+        self.top = initialRect.top
+        self.bottom = initialRect.bottom
+    }
+
+    var currentCropRect: NormalizedCropRect {
+        NormalizedCropRect(left: left, right: right, top: top, bottom: bottom)
+    }
+
+    func resetToFullFrame() {
+        left = 0.0
+        right = 1.0
+        top = 0.0
+        bottom = 1.0
+    }
+
+    func resetToInitial() {
+        left = initialRect.left
+        right = initialRect.right
+        top = initialRect.top
+        bottom = initialRect.bottom
+    }
+
+    var pixelDimensionsLabel: String {
+        guard let cg = sourceImage?.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return ""
+        }
+        let w = max(1, Int((Double(cg.width) * max(0.02, right - left)).rounded()))
+        let h = max(1, Int((Double(cg.height) * max(0.02, bottom - top)).rounded()))
+        return "\(w) × \(h) px"
+    }
+
+    func renderCroppedPNG() -> Data? {
+        guard let cg = sourceImage?.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return nil
+        }
+        let imgW = CGFloat(cg.width)
+        let imgH = CGFloat(cg.height)
+        let x = max(0, min(imgW - 4, CGFloat(left) * imgW))
+        let y = max(0, min(imgH - 4, CGFloat(top) * imgH))
+        let w = max(4, min(imgW - x, CGFloat(right - left) * imgW))
+        let h = max(4, min(imgH - y, CGFloat(bottom - top) * imgH))
+
+        guard let cropped = cg.cropping(to: CGRect(x: x, y: y, width: w, height: h)) else {
+            return nil
+        }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cropped, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+}
+
+private struct ScreenshotCropSheetView: View {
+    @ObservedObject var cropVM: ScreenshotCropViewModel
+    var onApply: (Data, NormalizedCropRect) -> Void
+    var onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Crop Screenshot")
+                    .font(.title3.bold())
+                Spacer()
+                Text(cropVM.pixelDimensionsLabel)
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(.secondary)
+            }
+
+            Text("Drag directly on the image to select the area to keep, or trim edges with the sliders below (great for hiding a second subtitle line).")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            if let image = cropVM.sourceImage {
+                GeometryReader { geo in
+                    let aspect = image.size.width / max(image.size.height, 1)
+                    let fitWidth = min(geo.size.width, geo.size.height * aspect)
+                    let fitHeight = fitWidth / max(aspect, 0.01)
+
+                    ZStack {
+                        Color.black.opacity(0.85)
+                            .cornerRadius(8)
+
+                        ZStack(alignment: .topLeading) {
+                            Image(nsImage: image)
+                                .resizable()
+                                .frame(width: fitWidth, height: fitHeight)
+
+                            // Dimmed margins outside the crop rectangle
+                            let cropX = CGFloat(cropVM.left) * fitWidth
+                            let cropY = CGFloat(cropVM.top) * fitHeight
+                            let cropW = max(8, CGFloat(cropVM.right - cropVM.left) * fitWidth)
+                            let cropH = max(8, CGFloat(cropVM.bottom - cropVM.top) * fitHeight)
+
+                            // Top mask
+                            Rectangle()
+                                .fill(Color.black.opacity(0.58))
+                                .frame(width: fitWidth, height: max(0, cropY))
+                            // Bottom mask
+                            Rectangle()
+                                .fill(Color.black.opacity(0.58))
+                                .frame(width: fitWidth, height: max(0, fitHeight - (cropY + cropH)))
+                                .offset(y: cropY + cropH)
+                            // Left mask
+                            Rectangle()
+                                .fill(Color.black.opacity(0.58))
+                                .frame(width: max(0, cropX), height: cropH)
+                                .offset(y: cropY)
+                            // Right mask
+                            Rectangle()
+                                .fill(Color.black.opacity(0.58))
+                                .frame(width: max(0, fitWidth - (cropX + cropW)), height: cropH)
+                                .offset(x: cropX + cropW, y: cropY)
+
+                            // Active crop border
+                            Rectangle()
+                                .stroke(Color.yellow, lineWidth: 2)
+                                .frame(width: cropW, height: cropH)
+                                .offset(x: cropX, y: cropY)
+                        }
+                        .frame(width: fitWidth, height: fitHeight)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 4)
+                                .onChanged { value in
+                                    let sx = max(0.0, min(1.0, Double(value.startLocation.x / fitWidth)))
+                                    let sy = max(0.0, min(1.0, Double(value.startLocation.y / fitHeight)))
+                                    let ex = max(0.0, min(1.0, Double(value.location.x / fitWidth)))
+                                    let ey = max(0.0, min(1.0, Double(value.location.y / fitHeight)))
+                                    let minX = min(sx, ex)
+                                    let maxX = max(sx, ex)
+                                    let minY = min(sy, ey)
+                                    let maxY = max(sy, ey)
+                                    if maxX - minX > 0.04 {
+                                        cropVM.left = minX
+                                        cropVM.right = maxX
+                                    }
+                                    if maxY - minY > 0.04 {
+                                        cropVM.top = minY
+                                        cropVM.bottom = maxY
+                                    }
+                                }
+                        )
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                }
+                .frame(height: 300)
+            }
+
+            // Quick edge trim sliders (super fast for trimming bottom subtitles)
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                GridRow {
+                    Text("Top").font(.caption).foregroundColor(.secondary)
+                    Slider(value: Binding(
+                        get: { cropVM.top },
+                        set: { cropVM.top = min($0, cropVM.bottom - 0.08) }
+                    ), in: 0...0.92)
+                    Text("Bottom").font(.caption).foregroundColor(.secondary)
+                    Slider(value: Binding(
+                        get: { 1.0 - cropVM.bottom },
+                        set: { cropVM.bottom = max(cropVM.top + 0.08, 1.0 - $0) }
+                    ), in: 0...0.92)
+                }
+                GridRow {
+                    Text("Left").font(.caption).foregroundColor(.secondary)
+                    Slider(value: Binding(
+                        get: { cropVM.left },
+                        set: { cropVM.left = min($0, cropVM.right - 0.08) }
+                    ), in: 0...0.92)
+                    Text("Right").font(.caption).foregroundColor(.secondary)
+                    Slider(value: Binding(
+                        get: { 1.0 - cropVM.right },
+                        set: { cropVM.right = max(cropVM.left + 0.08, 1.0 - $0) }
+                    ), in: 0...0.92)
+                }
+            }
+
+            HStack {
+                Button("Full Frame") {
+                    cropVM.resetToFullFrame()
+                }
+                Button("Reset") {
+                    cropVM.resetToInitial()
+                }
+                Spacer()
+                Button("Cancel") {
+                    onCancel()
+                }
+                .keyboardShortcut(.escape, modifiers: [])
+                Button("Apply Crop") {
+                    if let png = cropVM.renderCroppedPNG() {
+                        onApply(png, cropVM.currentCropRect)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 620, height: 520)
     }
 }

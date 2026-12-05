@@ -48,7 +48,9 @@ final class DictionaryService {
         word: String,
         contextSentence: String = "",
         sourceApp: String = "",
-        screenshotPNGData: Data? = nil
+        screenshotPNGData: Data? = nil,
+        originalScreenshotPNGData: Data? = nil,
+        initialCropRect: NormalizedCropRect? = nil
     ) -> LookupResult? {
         let cleaned = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
@@ -66,7 +68,9 @@ final class DictionaryService {
                 sourceName: cached.sourceName,
                 contextSentence: contextSentence.isEmpty ? cached.contextSentence : contextSentence,
                 sourceApp: sourceApp.isEmpty ? cached.sourceApp : sourceApp,
-                screenshotPNGData: screenshotPNGData ?? cached.screenshotPNGData
+                screenshotPNGData: screenshotPNGData ?? cached.screenshotPNGData,
+                originalScreenshotPNGData: originalScreenshotPNGData ?? cached.originalScreenshotPNGData,
+                initialCropRect: initialCropRect ?? cached.initialCropRect
             )
         }
 
@@ -97,7 +101,9 @@ final class DictionaryService {
             sourceName: "macOS Dictionary (Instant Offline)",
             contextSentence: contextSentence,
             sourceApp: sourceApp,
-            screenshotPNGData: screenshotPNGData
+            screenshotPNGData: screenshotPNGData,
+            originalScreenshotPNGData: originalScreenshotPNGData,
+            initialCropRect: initialCropRect
         )
     }
 
@@ -107,6 +113,8 @@ final class DictionaryService {
         contextSentence: String = "",
         sourceApp: String = "",
         screenshotPNGData: Data? = nil,
+        originalScreenshotPNGData: Data? = nil,
+        initialCropRect: NormalizedCropRect? = nil,
         settings: SettingsStore = .shared,
         onUpdate: @escaping @MainActor (LookupResult, Bool) -> Void
     ) async {
@@ -127,7 +135,9 @@ final class DictionaryService {
                 sourceName: cached.sourceName,
                 contextSentence: contextSentence.isEmpty ? cached.contextSentence : contextSentence,
                 sourceApp: sourceApp.isEmpty ? cached.sourceApp : sourceApp,
-                screenshotPNGData: screenshotPNGData ?? cached.screenshotPNGData
+                screenshotPNGData: screenshotPNGData ?? cached.screenshotPNGData,
+                originalScreenshotPNGData: originalScreenshotPNGData ?? cached.originalScreenshotPNGData,
+                initialCropRect: initialCropRect ?? cached.initialCropRect
             )
             await onUpdate(merged, false)
             return
@@ -256,7 +266,9 @@ final class DictionaryService {
             sourceName: currentSource,
             contextSentence: contextSentence,
             sourceApp: sourceApp,
-            screenshotPNGData: screenshotPNGData
+            screenshotPNGData: screenshotPNGData,
+            originalScreenshotPNGData: originalScreenshotPNGData,
+            initialCropRect: initialCropRect
         )
 
         if currentAIError.isEmpty {
@@ -271,6 +283,8 @@ final class DictionaryService {
         contextSentence: String = "",
         sourceApp: String = "",
         screenshotPNGData: Data? = nil,
+        originalScreenshotPNGData: Data? = nil,
+        initialCropRect: NormalizedCropRect? = nil,
         settings: SettingsStore = .shared
     ) async -> LookupResult {
         var latest: LookupResult?
@@ -294,7 +308,9 @@ final class DictionaryService {
             sourceName: "macOS Dictionary",
             contextSentence: contextSentence,
             sourceApp: sourceApp,
-            screenshotPNGData: screenshotPNGData
+            screenshotPNGData: screenshotPNGData,
+            originalScreenshotPNGData: originalScreenshotPNGData,
+            initialCropRect: initialCropRect
         )
     }
 
@@ -353,14 +369,24 @@ final class DictionaryService {
     }
 
     private func fetchOnlineENtoEN(word: String, lemma: String) async -> (phonetic: String, meanings: [WordMeaning], source: String)? {
+        let wordCount = word.split(whereSeparator: { $0.isWhitespace }).count
+        // Whole sentences (4+ words) are handled directly by AI without wasting time on single-word dictionary 404s
+        if wordCount >= 4 {
+            return nil
+        }
+
         let candidates = lookupCandidates(for: word, lemma: lemma)
-        for candidate in candidates {
-            if let apiResult = await fetchFromFreeDictionaryAPI(word: candidate) {
-                return (apiResult.phonetic, apiResult.meanings, "Free Dictionary API (EN→EN)")
+        if wordCount == 1 {
+            for candidate in candidates {
+                if let apiResult = await fetchFromFreeDictionaryAPI(word: candidate) {
+                    return (apiResult.phonetic, apiResult.meanings, "Free Dictionary API (EN→EN)")
+                }
             }
         }
+        // Wiktionary supports idioms & phrases (e.g. "bite the bullet") using underscore-joined titles
         for candidate in candidates {
-            if let wikiResult = await fetchFromWiktionary(word: candidate) {
+            let wikiQuery = candidate.replacingOccurrences(of: " ", with: "_")
+            if let wikiResult = await fetchFromWiktionary(word: wikiQuery) {
                 return ("", wikiResult, "Wiktionary (EN→EN)")
             }
         }

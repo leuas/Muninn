@@ -42,7 +42,16 @@ final class WordStore: ObservableObject {
             }
         }
 
-        let item = lookup.toSavedWord(screenshotFilename: screenshotName)
+        var originalName: String? = nil
+        if let origData = lookup.originalScreenshotPNGData {
+            let filename = "orig_\(UUID().uuidString.prefix(8)).png"
+            let url = screenshotsDirectory.appendingPathComponent(filename)
+            if (try? origData.write(to: url)) != nil {
+                originalName = filename
+            }
+        }
+
+        let item = lookup.toSavedWord(screenshotFilename: screenshotName, originalScreenshotFilename: originalName)
         words.insert(item, at: 0)
         save()
         return item
@@ -63,6 +72,9 @@ final class WordStore: ObservableObject {
         for word in words where ids.contains(word.id) {
             if let file = word.screenshotFilename {
                 try? FileManager.default.removeItem(at: screenshotsDirectory.appendingPathComponent(file))
+            }
+            if let orig = word.originalScreenshotFilename {
+                try? FileManager.default.removeItem(at: screenshotsDirectory.appendingPathComponent(orig))
             }
         }
         words.removeAll { ids.contains($0.id) }
@@ -89,6 +101,81 @@ final class WordStore: ObservableObject {
     func screenshotImage(for word: SavedWord) -> NSImage? {
         guard let url = screenshotURL(for: word) else { return nil }
         return NSImage(contentsOf: url)
+    }
+
+    func originalScreenshotImage(for word: SavedWord) -> NSImage? {
+        guard let filename = word.originalScreenshotFilename else { return nil }
+        let url = screenshotsDirectory.appendingPathComponent(filename)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return NSImage(contentsOf: url)
+    }
+
+    /// Saves a non-destructive crop: updates the displayed/exported `shot_` image and remembers `cropRect`,
+    /// while keeping the larger `orig_` image intact so the user can zoom back out or re-crop later.
+    @discardableResult
+    func applyNonDestructiveCrop(for wordID: UUID, croppedPNGData: Data, cropRect: NormalizedCropRect) -> SavedWord? {
+        guard let index = words.firstIndex(where: { $0.id == wordID }) else { return nil }
+        let oldShot = words[index].screenshotFilename
+
+        // If this word predated non-destructive originals, promote its current screenshot to orig_ once
+        if words[index].originalScreenshotFilename == nil, let oldShot {
+            let oldURL = screenshotsDirectory.appendingPathComponent(oldShot)
+            let promotedName = "orig_\(UUID().uuidString.prefix(8)).png"
+            let promotedURL = screenshotsDirectory.appendingPathComponent(promotedName)
+            if (try? FileManager.default.copyItem(at: oldURL, to: promotedURL)) != nil {
+                words[index].originalScreenshotFilename = promotedName
+            }
+        }
+
+        let newShot = "shot_\(UUID().uuidString.prefix(8)).png"
+        let newURL = screenshotsDirectory.appendingPathComponent(newShot)
+        guard (try? croppedPNGData.write(to: newURL, options: .atomic)) != nil else { return nil }
+
+        if let oldShot {
+            try? FileManager.default.removeItem(at: screenshotsDirectory.appendingPathComponent(oldShot))
+        }
+        words[index].screenshotFilename = newShot
+        words[index].screenshotCropRect = cropRect
+        save()
+        return words[index]
+    }
+
+    @discardableResult
+    func replaceScreenshot(for wordID: UUID, with pngData: Data) -> SavedWord? {
+        guard let index = words.firstIndex(where: { $0.id == wordID }) else { return nil }
+        let oldShot = words[index].screenshotFilename
+        let oldOrig = words[index].originalScreenshotFilename
+
+        let newShot = "shot_\(UUID().uuidString.prefix(8)).png"
+        let newOrig = "orig_\(UUID().uuidString.prefix(8)).png"
+        guard (try? pngData.write(to: screenshotsDirectory.appendingPathComponent(newShot), options: .atomic)) != nil,
+              (try? pngData.write(to: screenshotsDirectory.appendingPathComponent(newOrig), options: .atomic)) != nil else {
+            return nil
+        }
+
+        if let oldShot { try? FileManager.default.removeItem(at: screenshotsDirectory.appendingPathComponent(oldShot)) }
+        if let oldOrig { try? FileManager.default.removeItem(at: screenshotsDirectory.appendingPathComponent(oldOrig)) }
+        words[index].screenshotFilename = newShot
+        words[index].originalScreenshotFilename = newOrig
+        words[index].screenshotCropRect = .full
+        save()
+        return words[index]
+    }
+
+    @discardableResult
+    func removeScreenshot(for wordID: UUID) -> SavedWord? {
+        guard let index = words.firstIndex(where: { $0.id == wordID }) else { return nil }
+        if let oldShot = words[index].screenshotFilename {
+            try? FileManager.default.removeItem(at: screenshotsDirectory.appendingPathComponent(oldShot))
+        }
+        if let oldOrig = words[index].originalScreenshotFilename {
+            try? FileManager.default.removeItem(at: screenshotsDirectory.appendingPathComponent(oldOrig))
+        }
+        words[index].screenshotFilename = nil
+        words[index].originalScreenshotFilename = nil
+        words[index].screenshotCropRect = nil
+        save()
+        return words[index]
     }
 
     private func load() {

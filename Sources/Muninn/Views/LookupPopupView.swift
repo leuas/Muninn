@@ -38,7 +38,9 @@ final class LookupPopupViewModel: ObservableObject {
             word: captured.word,
             contextSentence: captured.contextSentence,
             sourceApp: captured.sourceApp,
-            screenshotPNGData: captured.screenshotPNGData
+            screenshotPNGData: captured.screenshotPNGData,
+            originalScreenshotPNGData: captured.originalScreenshotPNGData,
+            initialCropRect: captured.initialCropRect
         ) {
             self.result = instant
             self.isLoading = false
@@ -57,7 +59,9 @@ final class LookupPopupViewModel: ObservableObject {
                 word: captured.word,
                 contextSentence: captured.contextSentence,
                 sourceApp: captured.sourceApp,
-                screenshotPNGData: captured.screenshotPNGData
+                screenshotPNGData: captured.screenshotPNGData,
+                originalScreenshotPNGData: captured.originalScreenshotPNGData,
+                initialCropRect: captured.initialCropRect
             ) { updated, stillLoadingMore in
                 guard let self, !Task.isCancelled else { return }
                 self.handleProgressiveUpdate(updated, stillLoadingMore: stillLoadingMore)
