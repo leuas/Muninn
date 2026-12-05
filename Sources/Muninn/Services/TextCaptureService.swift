@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Foundation
 import ImageIO
+import ScreenCaptureKit
 import Vision
 
 struct RecognizedWordBox: Identifiable, Equatable {
@@ -79,7 +80,19 @@ struct CapturedContext {
 final class TextCaptureService {
     static let shared = TextCaptureService()
 
-    private init() {}
+    private let displayCacheLock = NSLock()
+    private var cachedDisplays: [CGDirectDisplayID: SCDisplay] = [:]
+    private var cachedOwnApp: SCRunningApplication?
+
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.clearDisplayCache()
+        }
+    }
 
     /// Pre-loads Apple Vision OCR models on the Neural Engine/GPU in the background at app launch
     /// so the very first shortcut lookup doesn't hit a 1.5–3s cold-start stall.
@@ -125,6 +138,8 @@ final class TextCaptureService {
         let frontApp: String
         let screenFrame: CGRect
         let primaryScreenHeight: CGFloat
+        let displayID: CGDirectDisplayID?
+        let backingScale: CGFloat
     }
 
     @MainActor
@@ -134,11 +149,14 @@ final class TextCaptureService {
         let activeScreen = NSScreen.screens.first(where: { NSMouseInRect(cursor, $0.frame, false) }) ?? NSScreen.main
         let screenFrame = activeScreen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let primaryHeight = NSScreen.screens.first?.frame.height ?? screenFrame.height
+        let displayID = activeScreen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
         return ScreenSnapshot(
             cursor: cursor,
             frontApp: frontApp,
             screenFrame: screenFrame,
-            primaryScreenHeight: primaryHeight
+            primaryScreenHeight: primaryHeight,
+            displayID: displayID,
+            backingScale: activeScreen?.backingScaleFactor ?? 2
         )
     }
 
@@ -147,14 +165,13 @@ final class TextCaptureService {
         let cursor = snap.cursor
         let frontApp = snap.frontApp
         let screenFrame = snap.screenFrame
-        let primaryHeight = snap.primaryScreenHeight
 
         // 1. FAST PATH: Selected text via Accessibility (~2ms) or fast clipboard poll (~15-30ms)
         if mode == .selectionOnly || mode == .auto {
             if let axResult = captureViaAccessibility() {
                 let word = normalizeSelectedWord(axResult.selected)
                 if !word.isEmpty {
-                    let cropPNG = includeScreenshot ? captureContextScreenshot(around: cursor, screenFrame: screenFrame, primaryHeight: primaryHeight, highlightWord: word) : nil
+                    let cropPNG = includeScreenshot ? await captureContextScreenshot(around: cursor, on: snap) : nil
                     return CapturedContext(
                         word: word,
                         contextSentence: axResult.context,
@@ -173,7 +190,7 @@ final class TextCaptureService {
                 let word = normalizeSelectedWord(clipText)
                 if !word.isEmpty {
                     let context = clipText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let cropPNG = includeScreenshot ? captureContextScreenshot(around: cursor, screenFrame: screenFrame, primaryHeight: primaryHeight, highlightWord: word) : nil
+                    let cropPNG = includeScreenshot ? await captureContextScreenshot(around: cursor, on: snap) : nil
                     return CapturedContext(
                         word: word,
                         contextSentence: context.count > word.count ? context : "",
@@ -199,7 +216,7 @@ final class TextCaptureService {
                 height: stripH
             )
 
-            if let stripImg = captureRegionImage(cocoaRect: stripFrame, primaryHeight: primaryHeight) {
+            if let stripImg = await captureRegionImage(cocoaRect: stripFrame, on: snap) {
                 let ocrStripImg = downscaleForFastOCR(stripImg, maxDimension: 1800) ?? stripImg
                 let stripWords = await recognizeWords(in: ocrStripImg, regionFrame: stripFrame, fastMode: false)
                 if let hit = findWordUnderCursor(cursor: cursor, in: stripWords, maxDistance: 18.0) {
@@ -232,7 +249,7 @@ final class TextCaptureService {
             }
 
             // 3. FALLBACK: No word under cursor -> scan full screen (fast JPEG + downscaled 1x OCR ~300ms)
-            if let fullImg = captureRegionImage(cocoaRect: screenFrame, primaryHeight: primaryHeight) {
+            if let fullImg = await captureRegionImage(cocoaRect: screenFrame, on: snap) {
                 let allWords = await recognizeScreenWords(in: fullImg, screenFrame: screenFrame, accurate: false)
                 return CapturedContext(
                     word: "",
@@ -271,7 +288,7 @@ final class TextCaptureService {
 
     func captureFullScreen() async -> ScreenCapture? {
         let snap = await snapshotScreenState()
-        guard let image = captureRegionImage(cocoaRect: snap.screenFrame, primaryHeight: snap.primaryScreenHeight) else {
+        guard let image = await captureRegionImage(cocoaRect: snap.screenFrame, on: snap) else {
             return nil
         }
         return ScreenCapture(image: image, screenFrame: snap.screenFrame, sourceApp: snap.frontApp, cursor: snap.cursor)
@@ -571,7 +588,7 @@ final class TextCaptureService {
         guard !selectedBoxes.isEmpty else { return nil }
 
         let ordered = Self.readingOrder(selectedBoxes)
-        let phrase = Self.phraseText(for: ordered)
+        let phrase = Self.phraseText(for: ordered, in: allWords)
         guard !phrase.isEmpty else { return nil }
         var highlights: [CGRect] = []
         var unionRect = ordered[0].screenRect
@@ -618,15 +635,26 @@ final class TextCaptureService {
         }
     }
 
-    /// Rebuilds the selected text from the OCR line strings so punctuation between the picked words survives
-    /// ("Well, it's fine" rather than "Well it's fine"). Words hyphen-stitched across a line break are written once,
-    /// as their stitched form, even when only one half was picked.
-    static func phraseText(for ordered: [RecognizedWordBox]) -> String {
+    /// Rebuilds the selected text from the OCR line strings. Each run of adjacent picked words is copied from its line,
+    /// keeping the punctuation between them ("Well, it's fine" rather than "Well it's fine"); separate runs — other
+    /// lines, or separate strokes — are joined in reading order. Words hyphen-stitched across a line break are written
+    /// once, as their stitched form, even when only one half was picked.
+    static func phraseText(for ordered: [RecognizedWordBox], in allWords: [RecognizedWordBox]) -> String {
         guard ordered.count > 1 else { return ordered.first?.word ?? "" }
+
+        var position: [UUID: Int] = [:]
+        for (index, box) in readingOrder(allWords).enumerated() {
+            position[box.id] = index
+        }
+        func isNext(_ box: RecognizedWordBox, after previous: RecognizedWordBox) -> Bool {
+            guard box.lineID == previous.lineID else { return false }
+            guard let a = position[previous.id], let b = position[box.id] else { return true }
+            return b == a + 1
+        }
 
         var groups: [[RecognizedWordBox]] = []
         for box in ordered {
-            if let last = groups.last?.last, last.lineID == box.lineID {
+            if let last = groups.last?.last, isNext(box, after: last) {
                 groups[groups.count - 1].append(box)
             } else {
                 groups.append([box])
@@ -731,7 +759,8 @@ final class TextCaptureService {
         return encodePNG(rendered)
     }
 
-    private func captureContextScreenshot(around cursor: NSPoint, screenFrame: CGRect, primaryHeight: CGFloat, highlightWord: String) -> Data? {
+    private func captureContextScreenshot(around cursor: NSPoint, on snap: ScreenSnapshot) async -> Data? {
+        let screenFrame = snap.screenFrame
         let cropW = min(960, screenFrame.width)
         let cropH = min(480, screenFrame.height)
         let rect = CGRect(
@@ -740,13 +769,97 @@ final class TextCaptureService {
             width: cropW,
             height: cropH
         )
-        guard let img = captureRegionImage(cocoaRect: rect, primaryHeight: primaryHeight) else { return nil }
+        guard let img = await captureRegionImage(cocoaRect: rect, on: snap) else { return nil }
         return encodePNG(img)
     }
 
-    // MARK: - Thread-Safe Screen Capture via /usr/sbin/screencapture + ImageIO
+    // MARK: - Screen Capture
 
-    private func captureRegionImage(cocoaRect: CGRect, primaryHeight: CGFloat) -> CGImage? {
+    /// Captures `cocoaRect` (AppKit screen coordinates) at full Retina resolution.
+    /// macOS 14+: ScreenCaptureKit, straight from memory. Otherwise, or if that fails: the `screencapture` tool,
+    /// which costs a process launch plus a JPEG round trip (~120–170 ms) and blurs small text.
+    private func captureRegionImage(cocoaRect: CGRect, on snap: ScreenSnapshot) async -> CGImage? {
+        if #available(macOS 14.0, *), let displayID = snap.displayID,
+           let image = await captureWithScreenCaptureKit(
+               cocoaRect: cocoaRect,
+               screenFrame: snap.screenFrame,
+               displayID: displayID,
+               scale: snap.backingScale
+           ) {
+            return image
+        }
+        return captureWithScreencaptureTool(cocoaRect: cocoaRect, primaryHeight: snap.primaryScreenHeight)
+    }
+
+    @available(macOS 14.0, *)
+    private func captureWithScreenCaptureKit(
+        cocoaRect: CGRect,
+        screenFrame: CGRect,
+        displayID: CGDirectDisplayID,
+        scale: CGFloat
+    ) async -> CGImage? {
+        guard let (display, ownApp) = await shareableDisplay(for: displayID) else { return nil }
+
+        let config = SCStreamConfiguration()
+        // sourceRect is in the display's own points, measured from its top-left corner
+        config.sourceRect = CGRect(
+            x: cocoaRect.minX - screenFrame.minX,
+            y: screenFrame.maxY - cocoaRect.maxY,
+            width: cocoaRect.width,
+            height: cocoaRect.height
+        )
+        config.width = max(16, Int((cocoaRect.width * scale).rounded()))
+        config.height = max(16, Int((cocoaRect.height * scale).rounded()))
+        config.showsCursor = false
+
+        // Leave Muninn's own windows (a popup that is just closing, the overlay) out of the picture
+        let filter = ownApp.map { SCContentFilter(display: display, excludingApplications: [$0], exceptingWindows: []) }
+            ?? SCContentFilter(display: display, excludingWindows: [])
+
+        do {
+            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        } catch {
+            // The cached display may be stale (sleep, resolution change); look it up again next time.
+            clearDisplayCache()
+            NSLog("Muninn: ScreenCaptureKit capture failed: %@", error.localizedDescription)
+            return nil
+        }
+    }
+
+    /// Looking up shareable content takes tens of milliseconds, so it is cached until the screen setup changes.
+    /// Also returns Muninn's own entry so its windows can be excluded from captures.
+    private func shareableDisplay(for displayID: CGDirectDisplayID) async -> (SCDisplay, SCRunningApplication?)? {
+        if let cached = cachedDisplay(for: displayID) {
+            return cached
+        }
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else {
+            return nil
+        }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let ownApp = content.applications.first { $0.processID == ownPID }
+        cacheDisplays(content.displays, ownApp: ownApp)
+        return content.displays.first { $0.displayID == displayID }.map { ($0, ownApp) }
+    }
+
+    private func cachedDisplay(for displayID: CGDirectDisplayID) -> (SCDisplay, SCRunningApplication?)? {
+        displayCacheLock.withLock { cachedDisplays[displayID].map { ($0, cachedOwnApp) } }
+    }
+
+    private func cacheDisplays(_ displays: [SCDisplay], ownApp: SCRunningApplication?) {
+        displayCacheLock.withLock {
+            for display in displays { cachedDisplays[display.displayID] = display }
+            cachedOwnApp = ownApp
+        }
+    }
+
+    private func clearDisplayCache() {
+        displayCacheLock.withLock {
+            cachedDisplays.removeAll()
+            cachedOwnApp = nil
+        }
+    }
+
+    private func captureWithScreencaptureTool(cocoaRect: CGRect, primaryHeight: CGFloat) -> CGImage? {
         let cgX = Int(cocoaRect.minX.rounded())
         let cgY = Int((primaryHeight - cocoaRect.maxY).rounded())
         let cgW = max(16, Int(cocoaRect.width.rounded()))

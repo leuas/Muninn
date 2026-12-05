@@ -1,52 +1,79 @@
 import Carbon
 import Foundation
 
+/// System-wide shortcuts via Carbon hot keys. Each `Slot` holds one shortcut and reports both its press and its
+/// release, so the brush can treat its pen key as "held down".
 final class GlobalHotkeyManager {
-    private var hotKeyRef: EventHotKeyRef?
-    private var eventHandlerRef: EventHandlerRef?
-    private var onPress: (() -> Void)?
-    private var onRelease: (() -> Void)?
+    enum Slot: UInt32 {
+        /// Look up the word under the cursor
+        case lookup = 1
+        /// The brush's pen key (the key part of the brush shortcut)
+        case brushPen = 2
+    }
 
-    private let hotKeyID = EventHotKeyID(signature: OSType(0x4C4B5550), id: 1) // "LKUP"
+    private struct Registration {
+        var ref: EventHotKeyRef?
+        let onPress: () -> Void
+        let onRelease: () -> Void
+    }
+
+    private static let signature = OSType(0x4C4B5550) // "LKUP"
+    private var registrations: [UInt32: Registration] = [:]
+    private var eventHandlerRef: EventHandlerRef?
 
     init() {
         installEventHandler()
     }
 
     deinit {
-        unregister()
+        for slot in registrations.keys {
+            if let ref = registrations[slot]?.ref { UnregisterEventHotKey(ref) }
+        }
         if let eventHandlerRef {
             RemoveEventHandler(eventHandlerRef)
         }
     }
 
-    /// `onPress` fires when the shortcut goes down and `onRelease` when it comes back up, so callers can tell
-    /// a quick tap from a press-and-hold.
-    func register(config: HotkeyConfig, onPress: @escaping () -> Void, onRelease: @escaping () -> Void) {
-        unregister()
-        self.onPress = onPress
-        self.onRelease = onRelease
+    /// Replaces whatever `slot` held. Returns false if macOS refused the shortcut (e.g. another app owns it).
+    @discardableResult
+    func register(
+        _ slot: Slot,
+        config: HotkeyConfig,
+        onPress: @escaping () -> Void,
+        onRelease: @escaping () -> Void = {}
+    ) -> Bool {
+        unregister(slot)
 
         var ref: EventHotKeyRef?
         let status = RegisterEventHotKey(
             config.keyCode,
             config.modifiers,
-            hotKeyID,
+            EventHotKeyID(signature: Self.signature, id: slot.rawValue),
             GetEventDispatcherTarget(),
             0,
             &ref
         )
-        if status == noErr {
-            self.hotKeyRef = ref
-        } else {
+        guard status == noErr else {
             NSLog("Muninn: Failed to register hotkey %@ (OSStatus %d)", config.displayTitle, status)
+            return false
         }
+        registrations[slot.rawValue] = Registration(ref: ref, onPress: onPress, onRelease: onRelease)
+        return true
     }
 
-    func unregister() {
-        if let hotKeyRef {
-            UnregisterEventHotKey(hotKeyRef)
-            self.hotKeyRef = nil
+    func unregister(_ slot: Slot) {
+        if let ref = registrations[slot.rawValue]?.ref {
+            UnregisterEventHotKey(ref)
+        }
+        registrations[slot.rawValue] = nil
+    }
+
+    private func handle(id: UInt32, isRelease: Bool) {
+        guard let registration = registrations[id] else { return }
+        if isRelease {
+            registration.onRelease()
+        } else {
+            registration.onPress()
         }
     }
 
@@ -59,7 +86,7 @@ final class GlobalHotkeyManager {
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         let callback: EventHandlerUPP = { _, event, userData in
             guard let userData, let event else { return OSStatus(eventNotHandledErr) }
-            var pressedID = EventHotKeyID()
+            var hotKeyID = EventHotKeyID()
             let status = GetEventParameter(
                 event,
                 EventParamName(kEventParamDirectObject),
@@ -67,21 +94,18 @@ final class GlobalHotkeyManager {
                 nil,
                 MemoryLayout<EventHotKeyID>.size,
                 nil,
-                &pressedID
+                &hotKeyID
             )
-            if status == noErr && pressedID.signature == OSType(0x4C4B5550) && pressedID.id == 1 {
-                let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
-                let isRelease = GetEventKind(event) == UInt32(kEventHotKeyReleased)
-                DispatchQueue.main.async {
-                    if isRelease {
-                        manager.onRelease?()
-                    } else {
-                        manager.onPress?()
-                    }
-                }
-                return noErr
+            guard status == noErr, hotKeyID.signature == GlobalHotkeyManager.signature else {
+                return OSStatus(eventNotHandledErr)
             }
-            return OSStatus(eventNotHandledErr)
+            let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
+            let isRelease = GetEventKind(event) == UInt32(kEventHotKeyReleased)
+            let id = hotKeyID.id
+            DispatchQueue.main.async {
+                manager.handle(id: id, isRelease: isRelease)
+            }
+            return noErr
         }
 
         InstallEventHandler(

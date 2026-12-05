@@ -47,6 +47,8 @@ swiftc \
     -framework AVFoundation \
     -framework NaturalLanguage \
     -framework CoreServices \
+    -framework ScreenCaptureKit \
+    -framework Security \
     -lsqlite3 \
     "${SWIFT_FILES[@]}" \
     -o "${BIN_PATH}"

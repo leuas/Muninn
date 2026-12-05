@@ -31,7 +31,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var ocrOverlayPanel: ScreenOverlayPanel?
     private var overlayViewModel: ScreenOCROverlayViewModel?
     private var overlayKeyMonitor: Any?
-    private var holdBrushTask: Task<Void, Never>?
     private var collectionWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var outsideClickMonitor: Any?
@@ -57,6 +56,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         SettingsStore.shared.onHotkeyChanged = { [weak self] newConfig in
             self?.registerHotkey(newConfig)
+        }
+        SettingsStore.shared.onBrushHotkeyChanged = { [weak self] newConfig in
+            self?.registerBrushHotkey(newConfig)
         }
 
         popupViewModel.onLayoutChange = { [weak self] expanded in
@@ -147,85 +149,116 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupGlobalHotkey() {
         registerHotkey(SettingsStore.shared.hotkey)
+        registerBrushHotkey(SettingsStore.shared.brushHotkey)
     }
 
     private func registerHotkey(_ config: HotkeyConfig) {
+        hotkeyManager.register(.lookup, config: config, onPress: { [weak self] in
+            self?.handleGlobalShortcutTriggered()
+        })
+    }
+
+    private func registerBrushHotkey(_ config: HotkeyConfig) {
         hotkeyManager.register(
+            .brushPen,
             config: config,
-            onPress: { [weak self] in self?.shortcutPressed() },
-            onRelease: { [weak self] in self?.shortcutReleased() }
+            onPress: { [weak self] in self?.brushPenPressed() },
+            onRelease: { [weak self] in self?.brushPenReleased() }
         )
     }
 
-    // MARK: - Shortcut: tap to look up, hold to brush
+    // MARK: - Brush shortcut: hold the modifiers (⌃⌥) for brush mode, hold the key (D) to paint
+    //
+    // The first press of the full shortcut freezes the screen and shows the brush. While the modifiers stay held,
+    // the key works as a pen: down paints along the pointer, up pauses so you can move elsewhere and add another
+    // stroke. Releasing the modifiers ends brush mode and translates & saves everything brushed as one entry.
+    // Brush mode starts on the key rather than on the bare modifiers, which other apps use for their own shortcuts.
 
-    /// How long the shortcut has to stay down before it becomes the brush instead of a normal lookup.
-    private static let brushHoldDelay: TimeInterval = 0.28
+    private var brushPenIsDown = false
+    private var brushCaptureTask: Task<Void, Never>?
+    private var brushTracker: Timer?
 
-    private enum ShortcutState {
-        case idle
-        /// Down, but not yet long enough to count as a hold.
-        case waitingForHold(DispatchWorkItem)
-        /// Held: the brush overlay is being prepared or is on screen.
-        case brushing
-        /// The brush was cancelled with Esc while the shortcut was still held; its release does nothing.
-        case cancelled
+    /// Whether the brush shortcut's modifiers are still held, read from the live keyboard state.
+    private var brushModeHeld: Bool {
+        SettingsStore.shared.brushHotkey.modifiersHeld(in: NSEvent.modifierFlags)
     }
 
-    private var shortcutState: ShortcutState = .idle
-
-    private func shortcutPressed() {
-        switch shortcutState {
-        case .idle, .cancelled:
-            let hold = DispatchWorkItem { [weak self] in self?.beginHoldBrush() }
-            shortcutState = .waitingForHold(hold)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.brushHoldDelay, execute: hold)
-        case .waitingForHold, .brushing:
-            break // key repeat while held
+    private func brushPenPressed() {
+        brushPenIsDown = true
+        if let vm = overlayViewModel, vm.mode == .brushShortcut {
+            vm.setPen(down: true)
+        } else if brushCaptureTask == nil {
+            startBrushSession()
         }
     }
 
-    private func shortcutReleased() {
-        let state = shortcutState
-        shortcutState = .idle
-        switch state {
-        case .waitingForHold(let hold):
-            hold.cancel()
-            handleGlobalShortcutTriggered()
-        case .brushing:
-            if let vm = overlayViewModel, vm.mode == .holdToBrush {
-                commitOverlay(vm, clickAt: nil)
-            } else {
-                // Let go before the brush overlay appeared: treat it as a normal tap.
-                holdBrushTask?.cancel()
-                handleGlobalShortcutTriggered()
-            }
-        case .idle, .cancelled:
-            break
+    private func brushPenReleased() {
+        brushPenIsDown = false
+        if let vm = overlayViewModel, vm.mode == .brushShortcut {
+            vm.setPen(down: false)
         }
     }
 
-    private func beginHoldBrush() {
-        guard case .waitingForHold = shortcutState else { return }
-        shortcutState = .brushing
+    private func startBrushSession() {
         activeCaptureTask?.cancel()
         hideLookupPanel()
         hideOCROverlay()
 
-        holdBrushTask = Task { @MainActor [weak self] in
+        brushCaptureTask = Task { @MainActor [weak self] in
             // Freeze the screen before anything of ours is drawn on it
             let shot = await TextCaptureService.shared.captureFullScreen()
-            guard let self, !Task.isCancelled, case .brushing = self.shortcutState else { return }
-            guard let shot else {
-                // No Screen Recording permission (or capture failed): the release falls back to a normal lookup.
-                return
-            }
-            self.presentOverlay(ScreenOCROverlayViewModel(
-                mode: .holdToBrush,
+            guard let self else { return }
+            self.brushCaptureTask = nil
+            // No Screen Recording permission, or brush mode was already let go
+            guard let shot, self.brushModeHeld else { return }
+
+            let vm = ScreenOCROverlayViewModel(
+                mode: .brushShortcut,
                 image: shot.image,
                 screenFrame: shot.screenFrame,
                 sourceApp: shot.sourceApp
-            ))
+            )
+            self.presentOverlay(vm)
+            vm.trackPointer(atScreenPoint: NSEvent.mouseLocation)
+            vm.setPen(down: self.brushPenIsDown)
+            self.startBrushTracking(vm)
+        }
+    }
+
+    /// Follows the pointer and watches the modifiers ~120 times a second while brushing. Reading the live state,
+    /// rather than waiting for events, works whichever app the mouse and keyboard events are routed to.
+    private func startBrushTracking(_ vm: ScreenOCROverlayViewModel) {
+        stopBrushTracking()
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self, weak vm] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard let vm, self.overlayViewModel === vm, !vm.isCommitting else {
+                    self.stopBrushTracking()
+                    return
+                }
+                if self.brushModeHeld {
+                    vm.trackPointer(atScreenPoint: NSEvent.mouseLocation)
+                } else {
+                    self.finishBrushSession(vm)
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        brushTracker = timer
+    }
+
+    private func stopBrushTracking() {
+        brushTracker?.invalidate()
+        brushTracker = nil
+    }
+
+    private func finishBrushSession(_ vm: ScreenOCROverlayViewModel) {
+        stopBrushTracking()
+        vm.setPen(down: false)
+        if vm.hasStrokes {
+            commitOverlay(vm, clickAt: nil)
+        } else {
+            hideOCROverlay()
         }
     }
 
@@ -311,7 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 onClick: { [weak self, weak vm] point in
                     guard let self, let vm else { return }
                     if vm.word(at: point) == nil {
-                        self.cancelOverlay()
+                        self.hideOCROverlay()
                     } else {
                         self.commitOverlay(vm, clickAt: point)
                     }
@@ -321,7 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.commitOverlay(vm, clickAt: nil)
                 },
                 onCancel: { [weak self] in
-                    self?.cancelOverlay()
+                    self?.hideOCROverlay()
                 }
             )
         )
@@ -338,13 +371,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// translated and saved to the collection.
     private func commitOverlay(_ vm: ScreenOCROverlayViewModel, clickAt clickPoint: CGPoint?) {
         guard overlayViewModel === vm, !vm.isCommitting else { return }
-
-        if clickPoint == nil && !vm.hasStrokes {
-            // Held the shortcut but never brushed: behave like a tap.
-            hideOCROverlay()
-            if vm.mode == .holdToBrush { handleGlobalShortcutTriggered() }
-            return
-        }
 
         vm.isCommitting = true
         Task { @MainActor [weak self] in
@@ -364,14 +390,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func cancelOverlay() {
-        hideOCROverlay()
-        if case .brushing = shortcutState {
-            shortcutState = .cancelled
-        }
-    }
-
     private func hideOCROverlay() {
+        stopBrushTracking()
         overlayViewModel?.cancelRecognition()
         overlayViewModel = nil
         ocrOverlayPanel?.orderOut(nil)
@@ -382,27 +402,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// While the overlay is key: Esc cancels (even with the shortcut's modifiers held), and the shortcut's key-up or
-    /// modifier release also ends a hold, in case the global hotkey's release event never arrives.
+    /// Esc closes the overlay, even while the brush shortcut's modifiers are held.
     private func installOverlayKeyMonitor() {
         if let monitor = overlayKeyMonitor {
             NSEvent.removeMonitor(monitor)
         }
-        overlayKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
-            guard let self else { return event }
-            let hotkey = SettingsStore.shared.hotkey
-            switch event.type {
-            case .keyDown where event.keyCode == UInt16(kVK_Escape):
-                self.cancelOverlay()
-                return nil
-            case .keyUp where UInt32(event.keyCode) == hotkey.keyCode:
-                self.shortcutReleased()
-            case .flagsChanged where !hotkey.modifiersHeld(in: event.modifierFlags):
-                self.shortcutReleased()
-            default:
-                break
-            }
-            return event
+        overlayKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == UInt16(kVK_Escape) else { return event }
+            self?.hideOCROverlay()
+            return nil
         }
     }
 

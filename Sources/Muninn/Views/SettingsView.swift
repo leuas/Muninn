@@ -5,7 +5,14 @@ import SwiftUI
 final class SettingsViewModel: ObservableObject {
     static let shared = SettingsViewModel()
 
-    @Published var isRecordingHotkey = false
+    enum ShortcutTarget {
+        case lookup
+        case brush
+    }
+
+    @Published var recordingTarget: ShortcutTarget?
+    /// Why the last shortcut change was refused, shown under that shortcut.
+    @Published var shortcutRejection: (target: ShortcutTarget, message: String)?
     @Published var accessibilityGranted = TextCaptureService.hasAccessibilityPermission(prompt: false)
     @Published var screenRecordingGranted = TextCaptureService.hasScreenRecordingPermission()
     @Published var isTestingAI = false
@@ -40,12 +47,13 @@ final class SettingsViewModel: ObservableObject {
         aiTestStatus = nil
     }
 
-    func toggleRecording(settings: SettingsStore) {
-        if isRecordingHotkey {
+    func toggleRecording(_ target: ShortcutTarget, settings: SettingsStore) {
+        if recordingTarget == target {
             stopRecording()
             return
         }
-        isRecordingHotkey = true
+        stopRecording()
+        recordingTarget = target
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -61,14 +69,29 @@ final class SettingsViewModel: ObservableObject {
 
             let keyCode = UInt32(event.keyCode)
             let title = HotkeyConfig.symbolString(keyCode: keyCode, modifiers: carbonMods)
-            settings.hotkey = HotkeyConfig(keyCode: keyCode, modifiers: carbonMods, displayTitle: title)
+            self.apply(HotkeyConfig(keyCode: keyCode, modifiers: carbonMods, displayTitle: title), to: target, settings: settings)
             self.stopRecording()
             return nil
         }
     }
 
+    /// Sets a shortcut unless it is already the other one (both can't own the same keys).
+    func apply(_ config: HotkeyConfig, to target: ShortcutTarget, settings: SettingsStore) {
+        let other = target == .lookup ? settings.brushHotkey : settings.hotkey
+        guard !config.hasSameKeys(as: other) else {
+            let otherName = target == .lookup ? "brush" : "lookup"
+            shortcutRejection = (target, "\(config.displayTitle) is already the \(otherName) shortcut.")
+            return
+        }
+        shortcutRejection = nil
+        switch target {
+        case .lookup: settings.hotkey = config
+        case .brush: settings.brushHotkey = config
+        }
+    }
+
     func stopRecording() {
-        isRecordingHotkey = false
+        recordingTarget = nil
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
@@ -86,15 +109,10 @@ struct SettingsView: View {
                 HStack {
                     Text("Current Shortcut:")
                     Spacer()
-                    Text(vm.isRecordingHotkey ? "Press keys…" : settings.hotkey.displayTitle)
-                        .font(.system(.body, design: .monospaced).bold())
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(vm.isRecordingHotkey ? Color.accentColor.opacity(0.2) : Color(nsColor: .controlBackgroundColor))
-                        .cornerRadius(6)
+                    shortcutBadge(settings.hotkey.displayTitle, recording: vm.recordingTarget == .lookup)
 
-                    Button(vm.isRecordingHotkey ? "Cancel" : "Record Custom") {
-                        vm.toggleRecording(settings: settings)
+                    Button(vm.recordingTarget == .lookup ? "Cancel" : "Record Custom") {
+                        vm.toggleRecording(.lookup, settings: settings)
                     }
                 }
 
@@ -104,14 +122,42 @@ struct SettingsView: View {
                     ForEach(HotkeyConfig.presets, id: \.displayTitle) { preset in
                         Button(preset.displayTitle) {
                             vm.stopRecording()
-                            settings.hotkey = preset
+                            vm.apply(preset, to: .lookup, settings: settings)
                         }
                         .buttonStyle(.bordered)
                         .tint(settings.hotkey == preset ? .accentColor : nil)
+                        .disabled(preset.hasSameKeys(as: settings.brushHotkey))
+                        .help(preset.hasSameKeys(as: settings.brushHotkey) ? "Already the brush shortcut" : "")
                     }
                 }
 
-                Text("Tap \(settings.hotkey.displayTitle) to look up the word under the cursor. Hold it to get a brush: paint over a phrase or sentence, then release to translate it and save it to your collection.")
+                rejectionNote(for: .lookup)
+
+                Text("Press \(settings.hotkey.displayTitle) to look up the selected word or the word under the cursor.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section("Brush Shortcut (Phrases & Sentences)") {
+                HStack {
+                    Text("Current Shortcut:")
+                    Spacer()
+                    shortcutBadge(
+                        "Hold \(settings.brushHotkey.modifierSymbols) + \(settings.brushHotkey.keySymbol)",
+                        recording: vm.recordingTarget == .brush
+                    )
+
+                    Button(vm.recordingTarget == .brush ? "Cancel" : "Record Custom") {
+                        vm.toggleRecording(.brush, settings: settings)
+                    }
+                }
+
+                rejectionNote(for: .brush)
+
+                let modeKeys = settings.brushHotkey.modifierSymbols
+                let pen = settings.brushHotkey.keySymbol
+                Text("Hold \(modeKeys), then hold \(pen) and move the pointer over words to brush them. Let go of \(pen) to pause and move somewhere else; hold \(pen) again to add more (e.g. the next line). Release \(modeKeys) to translate everything you brushed and save it to your collection as one entry. Record the shortcut by pressing the modifiers and the pen key together.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -183,6 +229,10 @@ struct SettingsView: View {
                 TextField("API Endpoint URL", text: $settings.aiEndpointURL)
                 TextField("Model Name", text: $settings.aiModelName)
                 SecureField("API Key (leave blank for local Ollama)", text: $settings.aiAPIKey)
+                Text("Stored in your macOS login keychain. After installing a new build, macOS may ask once to let Muninn read it — choose Always Allow.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 HStack {
                     Button {
@@ -258,6 +308,24 @@ struct SettingsView: View {
     private func openSystemSettings(_ urlString: String) {
         if let url = URL(string: urlString) {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func shortcutBadge(_ title: String, recording: Bool) -> some View {
+        Text(recording ? "Press keys…" : title)
+            .font(.system(.body, design: .monospaced).bold())
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(recording ? Color.accentColor.opacity(0.2) : Color(nsColor: .controlBackgroundColor))
+            .cornerRadius(6)
+    }
+
+    @ViewBuilder
+    private func rejectionNote(for target: SettingsViewModel.ShortcutTarget) -> some View {
+        if let rejection = vm.shortcutRejection, rejection.target == target {
+            Text(rejection.message)
+                .font(.caption)
+                .foregroundColor(.orange)
         }
     }
 }

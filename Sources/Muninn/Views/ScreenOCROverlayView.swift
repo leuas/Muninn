@@ -3,9 +3,10 @@ import SwiftUI
 
 /// State for the full-screen word overlay. It is shown in two ways:
 /// - `.scan`: from Scan Screen (or a lookup with no word under the cursor). Click a word to look it up, or
-///   brush across words and let go of the mouse to translate & save them.
-/// - `.holdToBrush`: while the lookup shortcut is held. Brush over words (several strokes are fine) and
-///   release the shortcut to translate & save them.
+///   drag across words with the mouse and let go to translate & save them.
+/// - `.brushShortcut`: from the brush shortcut (default ⌃⌥D). While its modifiers are held the overlay stays up;
+///   holding its key puts the pen down and the brush follows the pointer, letting go lifts it. Strokes made in
+///   different places are combined, and releasing the modifiers translates & saves everything brushed.
 ///
 /// Fast OCR fills in word boxes right away; an accurate pass then replaces them. Whatever is finally looked up
 /// is read from the accurate pass, because fast OCR misspells words and drops punctuation.
@@ -13,7 +14,7 @@ import SwiftUI
 final class ScreenOCROverlayViewModel: ObservableObject {
     enum Mode {
         case scan
-        case holdToBrush
+        case brushShortcut
     }
 
     static let brushWidth: CGFloat = 18
@@ -32,6 +33,8 @@ final class ScreenOCROverlayViewModel: ObservableObject {
     @Published private(set) var brushedWordIDs: Set<UUID> = []
     @Published private(set) var pointer: CGPoint?
     @Published private(set) var hoveredWordID: UUID?
+    /// `.brushShortcut`: whether the pen key is held, so moving the pointer paints.
+    @Published private(set) var isPenDown = false
     /// Set while the final text is being read, so the HUD can say so.
     @Published var isCommitting = false
 
@@ -150,6 +153,27 @@ final class ScreenOCROverlayViewModel: ObservableObject {
         brushedWordIDs = []
     }
 
+    /// `.brushShortcut`: putting the pen down starts a new stroke at the pointer; lifting it ends the stroke.
+    func setPen(down: Bool) {
+        guard down != isPenDown else { return }
+        isPenDown = down
+        if down {
+            if let pointer { continueStroke(to: pointer) }
+        } else {
+            endStroke()
+        }
+    }
+
+    /// `.brushShortcut`: follows the pointer (AppKit screen coordinates) and paints while the pen is down.
+    func trackPointer(atScreenPoint screenPoint: NSPoint) {
+        let local = CGPoint(x: screenPoint.x - screenFrame.minX, y: screenFrame.maxY - screenPoint.y)
+        guard local != pointer else { return }
+        pointerMoved(to: local)
+        if isPenDown {
+            continueStroke(to: local)
+        }
+    }
+
     private func markBrushedWords(touchedBy samples: [CGPoint]) {
         guard !samples.isEmpty else { return }
         var ids = brushedWordIDs
@@ -178,25 +202,35 @@ final class ScreenOCROverlayViewModel: ObservableObject {
         if isCommitting {
             return "Reading the brushed text…"
         }
-        let brushed = brushedWords
-        if !brushed.isEmpty {
-            let preview = TextCaptureService.phraseText(for: TextCaptureService.readingOrder(brushed))
-            let action = mode == .holdToBrush
-                ? "Release \(SettingsStore.shared.hotkey.displayTitle) to translate & save"
-                : "Release to translate & save"
-            return "\(action): \(preview)"
-        }
         if words.isEmpty {
             return isReadingText ? "Reading screen text…" : "No text found on this screen"
         }
+        let brushed = brushedWords
+        let preview = brushed.isEmpty
+            ? ""
+            : TextCaptureService.phraseText(for: TextCaptureService.readingOrder(brushed), in: words)
+
         switch mode {
-        case .holdToBrush:
-            return "Keep holding \(SettingsStore.shared.hotkey.displayTitle) and brush over words — release to translate & save"
-        case .scan:
-            if let id = hoveredWordID, let hovered = words.first(where: { $0.id == id }) {
-                return "Click to look up “\(hovered.word)”, or brush across words to translate & save"
+        case .brushShortcut:
+            let shortcut = SettingsStore.shared.brushHotkey
+            let modeKeys = shortcut.modifierSymbols, pen = shortcut.keySymbol
+            if isPenDown {
+                return preview.isEmpty
+                    ? "Brushing — move over words; let go of \(pen) to pause"
+                    : "Brushing: \(preview)"
             }
-            return "Click a word, or brush across a phrase or sentence to translate & save"
+            if preview.isEmpty {
+                return "Hold \(pen) and move over words to brush — release \(modeKeys) to finish"
+            }
+            return "Release \(modeKeys) to translate & save, or hold \(pen) to add more: \(preview)"
+        case .scan:
+            if !preview.isEmpty {
+                return "Release to translate & save: \(preview)"
+            }
+            if let id = hoveredWordID, let hovered = words.first(where: { $0.id == id }) {
+                return "Click to look up “\(hovered.word)”, or drag across words to translate & save"
+            }
+            return "Click a word, or drag across a phrase or sentence to translate & save"
         }
     }
 }
@@ -205,7 +239,7 @@ struct ScreenOCROverlayView: View {
     @ObservedObject var vm: ScreenOCROverlayViewModel
     /// A click (no drag) in `.scan` mode, in local overlay coordinates.
     var onClick: (CGPoint) -> Void
-    /// A finished brush stroke in `.scan` mode. (`.holdToBrush` commits when the shortcut is released.)
+    /// A finished mouse stroke in `.scan` mode. (`.brushShortcut` commits when its modifiers are released.)
     var onCommitBrush: () -> Void
     var onCancel: () -> Void
 

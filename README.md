@@ -32,7 +32,7 @@ Quick lookup, full-screen clickable OCR, the collection, and settings are one cl
 
 - **Works everywhere on screen**: Reads selected text via macOS Accessibility (with a non-destructive clipboard fallback for browsers and Electron apps) and seamlessly falls back to on-device **Apple Vision OCR** for games, images, videos, and scanned PDFs.
 - **Full-screen clickable OCR**: Press `⌘D` on empty space (or click **Scan Screen**) to freeze the screen and click any detected word — or brush across a phrase or sentence.
-- **Hold to brush & translate**: **Hold** `⌘D` and a brush appears. Paint over a group of words or a whole sentence (several strokes are fine), release the shortcut, and Muninn translates it and saves it to your collection with its punctuation intact. Sentence translation uses the AI provider from Settings.
+- **Brush phrases & sentences**: Hold `⌃⌥` and hold `D` — a brush follows your pointer. Let go of `D` to pause, move to the next line, and hold `D` again to keep going; every stroke is combined into one entry. Release `⌃⌥` and Muninn translates what you brushed (punctuation intact) and saves it to your collection. The brush shortcut is customizable; sentence translation uses the AI provider from Settings.
 - **Built for real reading**: Automatically stitches **hyphenated line breaks** (e.g. `bar-` + `coded` → `barcoded`, `fault-` + `tolerant` → `fault-tolerant`), filters out sidebars to capture clean single-column context, and tightly crops card screenshots around the sentence with the target word highlighted.
 - **Fast, non-flickering lookups**: Caches looked-up words in memory, fetches structured EN→EN definitions from [Free Dictionary API](https://dictionaryapi.dev/) and [Wiktionary](https://www.wiktionary.org/) (with offline **macOS Dictionary** fallback), and streams optional **BYOK AI** contextual translations in parallel.
 - **First-class Anki workflow**: Save words with `⌘S`, review and edit every field in the collection window, and export directly to `.apkg` (with light/dark `Muninn v2` card templates, sentence word highlighting, and embedded screenshots), `.tsv`, `.csv`, or **AnkiConnect**.
@@ -80,8 +80,8 @@ Grant these in **System Settings → Privacy & Security** (or directly via **Mun
 
 | Shortcut / Action | What it does |
 | :--- | :--- |
-| **`⌘D`** *(customizable)* | **Tap**: look up the selected word or the word under your cursor. If no word is under the cursor, opens the full-screen clickable OCR overlay. |
-| **Hold `⌘D`** | Shows a brush: paint over a phrase or sentence, then release to translate it and save it to your collection. Holding and releasing without brushing works like a tap. |
+| **`⌘D`** *(customizable)* | Look up the selected word or the word under your cursor. If no word is under the cursor, opens the full-screen clickable OCR overlay. |
+| **Hold `⌃⌥` + hold `D`** *(customizable)* | Brush: while `D` is held, the brush paints wherever the pointer moves. Let go of `D` to pause and move elsewhere, hold it again to add more. Release `⌃⌥` to translate everything brushed and save it to your collection. |
 | **`⌘S`** *(in popup)* | Save the current word, context sentence, AI translation, and highlighted screenshot to your collection. |
 | **`Esc`** | Dismiss the popup, OCR overlay, or brush. |
 | **Menu Bar Icon** | Quick manual lookup, trigger **Scan Full Screen**, open **Word Collection & Export**, or open **Settings**. |
@@ -90,7 +90,7 @@ Capture mode can be switched in **Settings**: **Auto (Selection → Cursor OCR)*
 
 ## AI Context Translation (Optional)
 
-Muninn works offline out of the box, or you can plug in your own API key in **Settings → AI Translation & Context API** for context-aware explanations and translations into any language:
+Muninn works offline out of the box, or you can plug in your own API key in **Settings → AI Translation & Context API** for context-aware explanations and translations into any language. The key is stored in your macOS login keychain (after installing a new build, macOS may ask once to let Muninn read it — choose **Always Allow**):
 
 - **One-click presets**: **OpenAI** (`gpt-4o-mini`), **Gemini** (`gemini-2.5-flash`), **DeepSeek** (`deepseek-chat`), and **Local Ollama** (`llama3.2`), or any OpenAI-compatible chat completions endpoint.
 - **Built-in connection tester**: Click **Test API Connection** to verify your key and model immediately.

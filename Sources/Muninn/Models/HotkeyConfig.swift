@@ -45,6 +45,30 @@ struct HotkeyConfig: Codable, Equatable {
         .controlOptionD
     ]
 
+    /// Brush: hold ⌃⌥ to stay in brush mode, hold D to paint.
+    static let brushDefault = controlOptionD
+    /// Used instead when the lookup shortcut is already ⌃⌥D.
+    static let brushFallback = HotkeyConfig(
+        keyCode: UInt32(kVK_ANSI_B),
+        modifiers: UInt32(controlKey | optionKey),
+        displayTitle: "⌃⌥B"
+    )
+
+    /// Same keys, ignoring the display title.
+    func hasSameKeys(as other: HotkeyConfig) -> Bool {
+        keyCode == other.keyCode && modifiers == other.modifiers
+    }
+
+    /// The modifier part alone, e.g. "⌃⌥".
+    var modifierSymbols: String {
+        Self.modifierString(modifiers)
+    }
+
+    /// The key part alone, e.g. "D".
+    var keySymbol: String {
+        Self.keyCodeToString(keyCode)
+    }
+
     /// Whether every modifier this shortcut needs is still held in `flags`.
     func modifiersHeld(in flags: NSEvent.ModifierFlags) -> Bool {
         let required: [(carbon: Int, flag: NSEvent.ModifierFlags)] = [
@@ -56,12 +80,15 @@ struct HotkeyConfig: Codable, Equatable {
     }
 
     static func symbolString(keyCode: UInt32, modifiers: UInt32) -> String {
+        modifierString(modifiers) + keyCodeToString(keyCode)
+    }
+
+    static func modifierString(_ modifiers: UInt32) -> String {
         var parts = ""
         if (modifiers & UInt32(controlKey)) != 0 { parts += "⌃" }
         if (modifiers & UInt32(optionKey)) != 0 { parts += "⌥" }
         if (modifiers & UInt32(shiftKey)) != 0 { parts += "⇧" }
         if (modifiers & UInt32(cmdKey)) != 0 { parts += "⌘" }
-        parts += keyCodeToString(keyCode)
         return parts
     }
 
