@@ -134,7 +134,7 @@ final class AnkiExporter {
             for item in words {
                 if let shotURL = wordStore.screenshotURL(for: item),
                    let data = try? Data(contentsOf: shotURL) {
-                    let mediaFilename = "lookupper_\(item.id.uuidString.prefix(8)).png"
+                    let mediaFilename = "muninn_\(item.id.uuidString.prefix(8)).png"
                     let numberedURL = tempDir.appendingPathComponent("\(mediaIndex)")
                     try data.write(to: numberedURL)
                     mediaMap["\(mediaIndex)"] = mediaFilename

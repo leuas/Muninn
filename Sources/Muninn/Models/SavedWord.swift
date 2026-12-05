@@ -118,7 +118,7 @@ struct SavedWord: Identifiable, Codable, Equatable, Hashable {
         translation: String = "",
         contextSentence: String = "",
         notes: String = "",
-        tags: [String] = ["lookupper"],
+        tags: [String] = ["muninn"],
         sourceApp: String = "",
         screenshotFilename: String? = nil,
         screenshotParts: [ScreenshotPart]? = nil,

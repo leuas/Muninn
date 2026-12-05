@@ -87,7 +87,7 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -106,6 +106,7 @@ EOF
 
 echo "🔏 Ad-hoc signing ${APP_BUNDLE}..."
 codesign --force --deep --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
+touch "${APP_BUNDLE}"
 
 echo ""
 echo "✅ Done! App bundle created at: ${APP_BUNDLE}"

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Combine
 
@@ -78,9 +79,10 @@ final class SettingsStore: ObservableObject {
         didSet { defaults.set(aiModelName, forKey: "lookupper.aiModelName") }
     }
 
-    /// Kept in the login keychain, never in UserDefaults.
+    /// Kept in the login keychain, never in UserDefaults. The in-memory value updates on every
+    /// keystroke; the keychain write is debounced so typing doesn't hit the keychain per character.
     @Published var aiAPIKey: String {
-        didSet { KeychainStore.set(aiAPIKey, forAccount: Self.apiKeyKeychainAccount) }
+        didSet { scheduleAPIKeyPersist() }
     }
 
     @Published var ankiConnectURL: String {
@@ -105,6 +107,24 @@ final class SettingsStore: ObservableObject {
 
     Follow the sentence's sense, not the dictionary's first entry. No other keys.
     """
+
+    private var apiKeyPersistWork: DispatchWorkItem?
+    private static let apiKeyPersistDelay: TimeInterval = 0.5
+
+    private func scheduleAPIKeyPersist() {
+        apiKeyPersistWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.flushAPIKey() }
+        apiKeyPersistWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.apiKeyPersistDelay, execute: work)
+    }
+
+    /// Writes any pending API key change to the keychain immediately.
+    func flushAPIKey() {
+        guard let work = apiKeyPersistWork else { return }
+        work.cancel()
+        apiKeyPersistWork = nil
+        KeychainStore.set(aiAPIKey, forAccount: Self.apiKeyKeychainAccount)
+    }
 
     var onHotkeyChanged: ((HotkeyConfig) -> Void)?
     var onBrushHotkeyChanged: ((HotkeyConfig) -> Void)?
@@ -145,6 +165,11 @@ final class SettingsStore: ObservableObject {
         self.aiAPIKey = Self.loadAPIKey(defaults: defaults, legacyKey: legacyAPIKeyDefaultsKey)
         self.ankiConnectURL = defaults.string(forKey: "lookupper.ankiConnectURL") ?? "http://127.0.0.1:8765"
         self.aiPromptTemplate = defaults.string(forKey: "lookupper.aiPromptTemplate") ?? Self.defaultAIPromptTemplate
+
+        // Don't lose a key typed just before quitting.
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.flushAPIKey() }
     }
 
     /// Reads the API key from the keychain, moving a plain-text key left by older versions out of UserDefaults.

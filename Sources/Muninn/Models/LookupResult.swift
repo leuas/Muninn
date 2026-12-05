@@ -122,7 +122,7 @@ struct LookupResult: Equatable {
     }
 
     private var defaultTags: [String] {
-        var result = ["lookupper"]
+        var result = ["muninn"]
         let cleanedApp = sourceApp
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: " ", with: "_")
