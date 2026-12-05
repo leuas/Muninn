@@ -16,18 +16,16 @@ Muninn 是一款轻量级原生 macOS 状态栏查词、本地 OCR 划词与 Ank
   <img src="docs/demo-lookup.gif" alt="Muninn 查词浮窗演示" />
 </p>
 
-无法精确指到单词时，直接用画笔在屏幕上涂抹任意文字——短语、句子或多行引文——Muninn 通过本地 OCR 识别后给出语境释义，并自动收藏到生词本：
+无法精确指到单词时，直接用画笔在屏幕上涂抹任意文字——短语或整句话——Muninn 通过本地 OCR 识别后给出语境释义，并自动收藏到生词本：
 
 <p align="center">
-  <img src="docs/demo-brush-lookup.gif" alt="涂抹短语 walk-in refrigerator 获取语境释义并收藏" />
+  <img src="docs/demo-brush-phrase.gif" alt="涂抹短语 in a bind 获取语境释义并自动收藏" />
 </p>
 
-<p align="center">
-  <img src="docs/demo-brush-sentence.gif" alt="涂抹整句话获取语境释义并收藏" />
-</p>
+连续涂抹多段文字，在托盘中确认后合并保存为一张卡片：
 
 <p align="center">
-  <img src="docs/demo-brush-quote.gif" alt="涂抹多行引文获取通俗解释并收藏" />
+  <img src="docs/demo-brush-multi.gif" alt="连续涂抹两段文字，在 Look-up mode 托盘中点击保存，获得语境释义并收藏" />
 </p>
 
 在生词本中集中回顾、编辑上下文例句与高亮截图，并直接导出为 Anki 牌组：

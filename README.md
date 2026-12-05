@@ -16,18 +16,16 @@ Press `⌘D` on any word, anywhere on screen — definitions appear cleanly, and
   <img src="docs/demo-lookup.gif" alt="Lookup popup for the word grind, showing definitions and a Saved to Collection confirmation" />
 </p>
 
-Can't point at a single word? Brush over any text on screen — a phrase, a sentence, or a whole multi-line quote — and Muninn reads it with on-device OCR, explains its meaning in context, and saves it to your collection:
+Can't point at a single word? Brush over any text on screen — a phrase or a whole sentence — and Muninn reads it with on-device OCR, explains its meaning in context, and saves it to your collection:
 
 <p align="center">
-  <img src="docs/demo-brush-lookup.gif" alt="Brushing over the phrase walk-in refrigerator to get its in-context meaning and save it to the collection" />
+  <img src="docs/demo-brush-phrase.gif" alt="Brushing over the phrase in a bind to get its in-context meaning, saved to the collection automatically" />
 </p>
 
-<p align="center">
-  <img src="docs/demo-brush-sentence.gif" alt="Brushing over a sentence to get its in-context meaning, then saving it to the collection" />
-</p>
+Brush several passages in a row, review them in the tray, then save them together as one card:
 
 <p align="center">
-  <img src="docs/demo-brush-quote.gif" alt="Brushing over a multi-line quote to get a plain-language explanation and save it to the collection" />
+  <img src="docs/demo-brush-multi.gif" alt="Brushing two passages, reviewing them in the Look-up mode tray, pressing Save, and getting the in-context meaning saved to the collection" />
 </p>
 
 Review and edit every saved word, its context sentence, and its highlighted screenshot in one place — then export to Anki:
