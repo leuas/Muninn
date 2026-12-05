@@ -133,6 +133,13 @@ final class ScreenOCROverlayViewModel: ObservableObject {
         mode == .brushShortcut || isStroking
     }
 
+    /// Word boxes are outlined only in the word picker (`.scan`), where you click or drag onto them. With the
+    /// brush shortcut the ink and the HUD's live "Brushing: …" preview show what was picked, so the screen
+    /// stays free of boxes.
+    var showsWordBoxes: Bool {
+        mode == .scan
+    }
+
     var brushedWords: [RecognizedWordBox] {
         words.filter { brushedWordIDs.contains($0.id) }
     }
@@ -263,14 +270,14 @@ struct ScreenOCROverlayView: View {
                 .resizable()
                 .frame(width: vm.screenFrame.width, height: vm.screenFrame.height)
 
-            // One Canvas draws the scrim, every word box, the ink and the brush tip, instead of one view per word.
+            // One Canvas draws the scrim, the word boxes (word picker only), the ink and the brush tip, instead of one view per word.
             Canvas { ctx, size in
                 ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.black.opacity(0.28)))
 
-                for box in vm.words {
+                for box in vm.words where vm.showsWordBoxes {
                     let path = Path(roundedRect: vm.localRect(for: box).insetBy(dx: -3, dy: -2), cornerRadius: 4)
                     let isBrushed = vm.brushedWordIDs.contains(box.id)
-                    let isHovered = vm.mode == .scan && box.id == vm.hoveredWordID
+                    let isHovered = box.id == vm.hoveredWordID
                     if isBrushed || isHovered {
                         ctx.fill(path, with: .color(Color.accentColor.opacity(isBrushed ? 0.42 : 0.32)))
                         ctx.stroke(path, with: .color(.accentColor), lineWidth: 2)
