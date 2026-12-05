@@ -157,7 +157,7 @@ struct SettingsView: View {
 
                 let modeKeys = settings.brushHotkey.modifierSymbols
                 let pen = settings.brushHotkey.keySymbol
-                Text("Hold \(modeKeys), then hold \(pen) and move the pointer over words to brush them. Let go of \(pen) to pause and move somewhere else; hold \(pen) again to add more (e.g. the next line). Releasing \(modeKeys) adds what you brushed to the current card and keeps look-up mode on — a glowing outline around the screen and a clip tray at the top. You can keep using the mouse and Space (e.g. to play the next subtitle) and brush again. Press Return to translate everything and save it as one card, with the screenshots stacked; Esc discards. Record the shortcut by pressing the modifiers and the pen key together.")
+                Text("Hold \(modeKeys), then hold \(pen) and move the pointer over words to brush them. Let go of \(pen) to pause and move somewhere else; hold \(pen) again to add more (e.g. the next line). Releasing \(modeKeys) adds what you brushed to the current card and keeps look-up mode on — a glowing outline around the screen and a clip tray at the top. You can keep using the mouse and Space (e.g. to play the next subtitle) and brush again. Press Return (or Enter) to finish: everything you brushed is translated as one sentence, saved as one card with the screenshots stacked, and shown in the result popup, and look-up mode ends. Esc discards it instead. Record the shortcut by pressing the modifiers and the pen key together.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
