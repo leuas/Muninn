@@ -14,6 +14,10 @@ final class SettingsStore: ObservableObject {
 
     private let defaults = UserDefaults.standard
     private let hotkeyKey = "lookupper.hotkey"
+    private let brushHotkeyKey = "muninn.brushHotkey"
+    /// Pre-Keychain versions stored the API key in plain text under this UserDefaults key.
+    private let legacyAPIKeyDefaultsKey = "lookupper.aiAPIKey"
+    private static let apiKeyKeychainAccount = "aiAPIKey"
 
     @Published var hotkey: HotkeyConfig {
         didSet {
@@ -21,6 +25,16 @@ final class SettingsStore: ObservableObject {
                 defaults.set(encoded, forKey: hotkeyKey)
             }
             onHotkeyChanged?(hotkey)
+        }
+    }
+
+    /// Hold the modifiers to stay in brush mode; hold the key to paint.
+    @Published var brushHotkey: HotkeyConfig {
+        didSet {
+            if let encoded = try? JSONEncoder().encode(brushHotkey) {
+                defaults.set(encoded, forKey: brushHotkeyKey)
+            }
+            onBrushHotkeyChanged?(brushHotkey)
         }
     }
 
@@ -64,8 +78,9 @@ final class SettingsStore: ObservableObject {
         didSet { defaults.set(aiModelName, forKey: "lookupper.aiModelName") }
     }
 
+    /// Kept in the login keychain, never in UserDefaults.
     @Published var aiAPIKey: String {
-        didSet { defaults.set(aiAPIKey, forKey: "lookupper.aiAPIKey") }
+        didSet { KeychainStore.set(aiAPIKey, forAccount: Self.apiKeyKeychainAccount) }
     }
 
     @Published var ankiConnectURL: String {
@@ -77,28 +92,38 @@ final class SettingsStore: ObservableObject {
     }
 
     static let defaultAIPromptTemplate = """
-    Captured token (exact spelling; do not switch to a related word or lemma): \"{{word}}\"
+    Captured text (a word, phrase, or sentence; exact spelling; do not switch to a related word or lemma): \"{{word}}\"
     Word language: {{targetLanguage}}
     Translate into: {{nativeLanguage}}
     {{contextClause}}
 
     Return ONLY minified JSON (no markdown, no code fences) with these string keys:
-    - \"partOfSpeech\": one label for THIS token in the sentence (noun, verb, adjective, adverb, idiom, phrase), or \"\".
-    - \"phonetic\": IPA for this token, or \"\".
-    - \"translation\": a short {{nativeLanguage}} translation of this token as used here (2–6 words).
+    - \"partOfSpeech\": one label for THIS text in the sentence (noun, verb, adjective, adverb, idiom, phrase, sentence), or \"\".
+    - \"phonetic\": IPA for a single word or short phrase, or \"\" for a sentence.
+    - \"translation\": a natural {{nativeLanguage}} translation of this text as used here (2–6 words for a word or phrase; translate a sentence in full).
     - \"explanation\": one short {{targetLanguage}} sentence, max 25 words, of the meaning in this sentence.
 
     Follow the sentence's sense, not the dictionary's first entry. No other keys.
     """
 
     var onHotkeyChanged: ((HotkeyConfig) -> Void)?
+    var onBrushHotkeyChanged: ((HotkeyConfig) -> Void)?
 
     private init() {
+        let lookupHotkey: HotkeyConfig
         if let data = defaults.data(forKey: hotkeyKey),
            let decoded = try? JSONDecoder().decode(HotkeyConfig.self, from: data) {
-            self.hotkey = decoded
+            lookupHotkey = decoded
         } else {
-            self.hotkey = .commandD
+            lookupHotkey = .commandD
+        }
+        self.hotkey = lookupHotkey
+
+        if let data = defaults.data(forKey: brushHotkeyKey),
+           let decoded = try? JSONDecoder().decode(HotkeyConfig.self, from: data) {
+            self.brushHotkey = decoded
+        } else {
+            self.brushHotkey = lookupHotkey.hasSameKeys(as: .brushDefault) ? .brushFallback : .brushDefault
         }
 
         if let rawMode = defaults.string(forKey: "lookupper.captureMode"),
@@ -117,8 +142,20 @@ final class SettingsStore: ObservableObject {
         self.useAIProvider = defaults.object(forKey: "lookupper.useAIProvider") as? Bool ?? false
         self.aiEndpointURL = defaults.string(forKey: "lookupper.aiEndpointURL") ?? "http://localhost:11434/v1/chat/completions"
         self.aiModelName = defaults.string(forKey: "lookupper.aiModelName") ?? "llama3.2"
-        self.aiAPIKey = defaults.string(forKey: "lookupper.aiAPIKey") ?? ""
+        self.aiAPIKey = Self.loadAPIKey(defaults: defaults, legacyKey: legacyAPIKeyDefaultsKey)
         self.ankiConnectURL = defaults.string(forKey: "lookupper.ankiConnectURL") ?? "http://127.0.0.1:8765"
         self.aiPromptTemplate = defaults.string(forKey: "lookupper.aiPromptTemplate") ?? Self.defaultAIPromptTemplate
+    }
+
+    /// Reads the API key from the keychain, moving a plain-text key left by older versions out of UserDefaults.
+    /// The plain-text copy is only deleted once the keychain write succeeded, so a failure can't lose the key.
+    private static func loadAPIKey(defaults: UserDefaults, legacyKey: String) -> String {
+        if let legacy = defaults.string(forKey: legacyKey) {
+            if legacy.isEmpty || KeychainStore.set(legacy, forAccount: apiKeyKeychainAccount) {
+                defaults.removeObject(forKey: legacyKey)
+            }
+            if !legacy.isEmpty { return legacy }
+        }
+        return KeychainStore.string(forAccount: apiKeyKeychainAccount) ?? ""
     }
 }

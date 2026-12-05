@@ -16,10 +16,28 @@ Press `⌘D` on any word, anywhere on screen — definitions appear cleanly, and
   <img src="docs/demo-lookup.gif" alt="Lookup popup for the word grind, showing definitions and a Saved to Collection confirmation" />
 </p>
 
+Can't point at a single word? Brush over any text on screen — a phrase or a whole sentence — and Muninn reads it with on-device OCR, explains its meaning in context, and saves it to your collection:
+
+<p align="center">
+  <img src="docs/demo-brush-phrase.gif" alt="Brushing over the phrase topped her wish with a cherry to get its in-context meaning, saved to the collection automatically" />
+</p>
+
+Brush several passages in a row, review them in the tray, then save them together as one card:
+
+<p align="center">
+  <img src="docs/demo-brush-multi.gif" alt="Brushing two passages, reviewing them in the Look-up mode tray, pressing Save, and getting the in-context meaning saved to the collection" />
+</p>
+
 Review and edit every saved word, its context sentence, and its highlighted screenshot in one place — then export to Anki:
 
 <p align="center">
   <img src="docs/demo-collection.gif" alt="Word Collection window with the Anki card preview for shakeout" />
+</p>
+
+Cards can hold several screenshots. Drag to reposition each one, zoom, trim its edges with the sliders, and choose a stacked or side-by-side layout before applying:
+
+<p align="center">
+  <img src="docs/demo-edit-screenshots.png" width="80%" alt="Edit Screenshots dialog with three stacked screenshots, drag-and-zoom controls, edge-trim sliders, and Stacked / Side by Side layout toggle" />
 </p>
 
 Quick lookup, full-screen clickable OCR, the collection, and settings are one click away in the menu bar:
@@ -31,7 +49,8 @@ Quick lookup, full-screen clickable OCR, the collection, and settings are one cl
 ## Why Muninn?
 
 - **Works everywhere on screen**: Reads selected text via macOS Accessibility (with a non-destructive clipboard fallback for browsers and Electron apps) and seamlessly falls back to on-device **Apple Vision OCR** for games, images, videos, and scanned PDFs.
-- **Full-screen clickable OCR**: Press `⌘D` on empty space (or click **Scan Screen**) to freeze the screen and click any detected word.
+- **Full-screen clickable OCR**: Press `⌘D` on empty space (or click **Scan Screen**) to freeze the screen and click any detected word — or brush across a phrase or sentence.
+- **Brush phrases & sentences — even across subtitle frames**: Hold `⌃⌥` and hold `D` — a brush follows your pointer. Let go of `D` to pause, move to the next line, and hold `D` again to keep going. Releasing `⌃⌥` adds what you brushed to the current card and keeps look-up mode on — a glowing outline around the screen and a clip tray at the top, with nothing covering the video: you can still use the mouse and `Space` to play it, then brush the next subtitle frame too. Press `Return` to translate everything as one sentence (punctuation intact) and save one card with the frames' screenshots stacked; `Esc` discards. The brush shortcut is customizable; sentence translation uses the AI provider from Settings.
 - **Built for real reading**: Automatically stitches **hyphenated line breaks** (e.g. `bar-` + `coded` → `barcoded`, `fault-` + `tolerant` → `fault-tolerant`), filters out sidebars to capture clean single-column context, and tightly crops card screenshots around the sentence with the target word highlighted.
 - **Fast, non-flickering lookups**: Caches looked-up words in memory, fetches structured EN→EN definitions from [Free Dictionary API](https://dictionaryapi.dev/) and [Wiktionary](https://www.wiktionary.org/) (with offline **macOS Dictionary** fallback), and streams optional **BYOK AI** contextual translations in parallel.
 - **First-class Anki workflow**: Save words with `⌘S`, review and edit every field in the collection window, and export directly to `.apkg` (with light/dark `Muninn v2` card templates, sentence word highlighting, and embedded screenshots), `.tsv`, `.csv`, or **AnkiConnect**.
@@ -80,15 +99,17 @@ Grant these in **System Settings → Privacy & Security** (or directly via **Mun
 | Shortcut / Action | What it does |
 | :--- | :--- |
 | **`⌘D`** *(customizable)* | Look up the selected word or the word under your cursor. If no word is under the cursor, opens the full-screen clickable OCR overlay. |
+| **Hold `⌃⌥` + hold `D`** *(customizable)* | Brush: while `D` is held, the brush paints wherever the pointer moves. Let go of `D` to pause and move elsewhere, hold it again to add more. Release `⌃⌥` to add the brushed words to the current card (look-up mode: a glowing outline around the screen and a clip tray; the mouse and `Space` still reach your apps), then brush more frames if you like. |
+| **`Return`** *(look-up mode)* | Translate every brushed clip as one phrase and save one card with their screenshots stacked. While Muninn's own popup, Collection, or Settings window is in use, `Return` and `Esc` work there as usual and your clips are kept. |
 | **`⌘S`** *(in popup)* | Save the current word, context sentence, AI translation, and highlighted screenshot to your collection. |
-| **`Esc`** | Dismiss the popup or OCR overlay. |
+| **`Esc`** | Dismiss the popup, OCR overlay, or brush. In look-up mode, discard the clips. |
 | **Menu Bar Icon** | Quick manual lookup, trigger **Scan Full Screen**, open **Word Collection & Export**, or open **Settings**. |
 
 Capture mode can be switched in **Settings**: **Auto (Selection → Cursor OCR)**, **Selected Text Only**, or **Cursor OCR Only**.
 
 ## AI Context Translation (Optional)
 
-Muninn works offline out of the box, or you can plug in your own API key in **Settings → AI Translation & Context API** for context-aware explanations and translations into any language:
+Muninn works offline out of the box, or you can plug in your own API key in **Settings → AI Translation & Context API** for context-aware explanations and translations into any language. The key is stored in your macOS login keychain (after installing a new build, macOS may ask once to let Muninn read it — choose **Always Allow**):
 
 - **One-click presets**: **OpenAI** (`gpt-4o-mini`), **Gemini** (`gemini-2.5-flash`), **DeepSeek** (`deepseek-chat`), and **Local Ollama** (`llama3.2`), or any OpenAI-compatible chat completions endpoint.
 - **Built-in connection tester**: Click **Test API Connection** to verify your key and model immediately.
@@ -106,7 +127,7 @@ Use **Reset** anytime to restore the default prompt.
 
 ## Anki Export
 
-Open **Word Collection** from the menu bar to search, filter (**All / Unexported / Exported**), preview highlighted screenshots, edit any card field, and export:
+Open **Word Collection** from the menu bar to search, filter (**All / Unexported / Exported**), preview highlighted screenshots, edit any card field, and export. **Edit** on a screenshot lets you drag and scroll/pinch to zoom each picture separately, trim its edges, and — for cards brushed across several frames — choose **Stacked** or **Side by Side**; Anki gets the combined image:
 
 | Format | Best for |
 | :--- | :--- |

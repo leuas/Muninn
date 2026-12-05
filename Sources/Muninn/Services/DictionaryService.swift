@@ -7,8 +7,20 @@ final class DictionaryService {
 
     private let dictSession: URLSession
     private let aiSession: URLSession
-    private var cache: [String: LookupResult] = [:]
-    private let cacheLock = NSLock()
+    /// Bounded, thread-safe lookup cache. Entries never carry screenshots: those belong to a single capture, and
+    /// keeping them here grew memory by ~1 MB per lookup for the life of the app.
+    private let cache: NSCache<NSString, CacheEntry> = {
+        let cache = NSCache<NSString, CacheEntry>()
+        cache.countLimit = 500
+        return cache
+    }()
+    private final class CacheEntry {
+        let result: LookupResult
+        init(_ result: LookupResult) { self.result = result }
+    }
+    /// One lemma tagger reused under a lock; creating an NLTagger per call costs ~0.5 ms each time.
+    private let lemmaTagger = NLTagger(tagSchemes: [.lemma])
+    private let lemmaLock = NSLock()
 
     private init() {
         let dictConfig = URLSessionConfiguration.default
@@ -36,11 +48,24 @@ final class DictionaryService {
     }
 
     private func getCached(_ key: String) -> LookupResult? {
-        cacheLock.withLock { cache[key] }
+        cache.object(forKey: key as NSString)?.result
     }
 
     private func setCached(_ key: String, value: LookupResult) {
-        cacheLock.withLock { cache[key] = value }
+        let withoutScreenshots = LookupResult(
+            queryWord: value.queryWord,
+            lemma: value.lemma,
+            phonetic: value.phonetic,
+            meanings: value.meanings,
+            translation: value.translation,
+            aiExplanation: value.aiExplanation,
+            aiError: value.aiError,
+            sourceName: value.sourceName,
+            contextSentence: value.contextSentence,
+            sourceApp: value.sourceApp,
+            screenshotPNGData: nil
+        )
+        cache.setObject(CacheEntry(withoutScreenshots), forKey: key as NSString)
     }
 
     /// Instant synchronous offline lookup (~2ms) so the popup displays a definition immediately.
@@ -48,7 +73,8 @@ final class DictionaryService {
         word: String,
         contextSentence: String = "",
         sourceApp: String = "",
-        screenshotPNGData: Data? = nil
+        screenshotPNGData: Data? = nil,
+        screenshotParts: [CapturedScreenshotPart] = []
     ) -> LookupResult? {
         let cleaned = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
@@ -66,7 +92,8 @@ final class DictionaryService {
                 sourceName: cached.sourceName,
                 contextSentence: contextSentence.isEmpty ? cached.contextSentence : contextSentence,
                 sourceApp: sourceApp.isEmpty ? cached.sourceApp : sourceApp,
-                screenshotPNGData: screenshotPNGData ?? cached.screenshotPNGData
+                screenshotPNGData: screenshotPNGData ?? cached.screenshotPNGData,
+                screenshotParts: screenshotParts
             )
         }
 
@@ -97,7 +124,8 @@ final class DictionaryService {
             sourceName: "macOS Dictionary (Instant Offline)",
             contextSentence: contextSentence,
             sourceApp: sourceApp,
-            screenshotPNGData: screenshotPNGData
+            screenshotPNGData: screenshotPNGData,
+            screenshotParts: screenshotParts
         )
     }
 
@@ -107,6 +135,7 @@ final class DictionaryService {
         contextSentence: String = "",
         sourceApp: String = "",
         screenshotPNGData: Data? = nil,
+        screenshotParts: [CapturedScreenshotPart] = [],
         settings: SettingsStore = .shared,
         onUpdate: @escaping @MainActor (LookupResult, Bool) -> Void
     ) async {
@@ -127,7 +156,8 @@ final class DictionaryService {
                 sourceName: cached.sourceName,
                 contextSentence: contextSentence.isEmpty ? cached.contextSentence : contextSentence,
                 sourceApp: sourceApp.isEmpty ? cached.sourceApp : sourceApp,
-                screenshotPNGData: screenshotPNGData ?? cached.screenshotPNGData
+                screenshotPNGData: screenshotPNGData ?? cached.screenshotPNGData,
+                screenshotParts: screenshotParts
             )
             await onUpdate(merged, false)
             return
@@ -161,7 +191,8 @@ final class DictionaryService {
                     sourceName: currentSource,
                     contextSentence: contextSentence,
                     sourceApp: sourceApp,
-                    screenshotPNGData: screenshotPNGData
+                    screenshotPNGData: screenshotPNGData,
+                    screenshotParts: screenshotParts
                 )
                 await onUpdate(offlineResult, shouldFetchAI)
             }
@@ -213,7 +244,8 @@ final class DictionaryService {
                 sourceName: currentSource,
                 contextSentence: contextSentence,
                 sourceApp: sourceApp,
-                screenshotPNGData: screenshotPNGData
+                screenshotPNGData: screenshotPNGData,
+                screenshotParts: screenshotParts
             )
             await onUpdate(partial, shouldFetchAI)
         }
@@ -256,7 +288,8 @@ final class DictionaryService {
             sourceName: currentSource,
             contextSentence: contextSentence,
             sourceApp: sourceApp,
-            screenshotPNGData: screenshotPNGData
+            screenshotPNGData: screenshotPNGData,
+            screenshotParts: screenshotParts
         )
 
         if currentAIError.isEmpty {
@@ -271,6 +304,7 @@ final class DictionaryService {
         contextSentence: String = "",
         sourceApp: String = "",
         screenshotPNGData: Data? = nil,
+        screenshotParts: [CapturedScreenshotPart] = [],
         settings: SettingsStore = .shared
     ) async -> LookupResult {
         var latest: LookupResult?
@@ -279,6 +313,7 @@ final class DictionaryService {
             contextSentence: contextSentence,
             sourceApp: sourceApp,
             screenshotPNGData: screenshotPNGData,
+            screenshotParts: screenshotParts,
             settings: settings
         ) { res, _ in
             latest = res
@@ -294,7 +329,8 @@ final class DictionaryService {
             sourceName: "macOS Dictionary",
             contextSentence: contextSentence,
             sourceApp: sourceApp,
-            screenshotPNGData: screenshotPNGData
+            screenshotPNGData: screenshotPNGData,
+            screenshotParts: screenshotParts
         )
     }
 
@@ -353,14 +389,24 @@ final class DictionaryService {
     }
 
     private func fetchOnlineENtoEN(word: String, lemma: String) async -> (phonetic: String, meanings: [WordMeaning], source: String)? {
+        let wordCount = word.split(whereSeparator: { $0.isWhitespace }).count
+        // Whole sentences (4+ words) are handled directly by AI without wasting time on single-word dictionary 404s
+        if wordCount >= 4 {
+            return nil
+        }
+
         let candidates = lookupCandidates(for: word, lemma: lemma)
-        for candidate in candidates {
-            if let apiResult = await fetchFromFreeDictionaryAPI(word: candidate) {
-                return (apiResult.phonetic, apiResult.meanings, "Free Dictionary API (EN→EN)")
+        if wordCount == 1 {
+            for candidate in candidates {
+                if let apiResult = await fetchFromFreeDictionaryAPI(word: candidate) {
+                    return (apiResult.phonetic, apiResult.meanings, "Free Dictionary API (EN→EN)")
+                }
             }
         }
+        // Wiktionary supports idioms & phrases (e.g. "bite the bullet") using underscore-joined titles
         for candidate in candidates {
-            if let wikiResult = await fetchFromWiktionary(word: candidate) {
+            let wikiQuery = candidate.replacingOccurrences(of: " ", with: "_")
+            if let wikiResult = await fetchFromWiktionary(word: wikiQuery) {
                 return ("", wikiResult, "Wiktionary (EN→EN)")
             }
         }
@@ -413,10 +459,12 @@ final class DictionaryService {
 
     private func lemmatize(_ text: String) -> String {
         guard !text.isEmpty, !text.contains(" ") else { return text }
-        let tagger = NLTagger(tagSchemes: [.lemma])
-        tagger.string = text
-        let (tag, _) = tagger.tag(at: text.startIndex, unit: .word, scheme: .lemma)
-        if let lemma = tag?.rawValue, !lemma.isEmpty {
+        let lemma = lemmaLock.withLock { () -> String? in
+            lemmaTagger.string = text
+            let (tag, _) = lemmaTagger.tag(at: text.startIndex, unit: .word, scheme: .lemma)
+            return tag?.rawValue
+        }
+        if let lemma, !lemma.isEmpty {
             return lemma
         }
         return text

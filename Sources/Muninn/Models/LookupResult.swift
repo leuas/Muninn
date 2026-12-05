@@ -8,6 +8,14 @@ struct WordMeaning: Identifiable, Equatable {
     let synonyms: [String]
 }
 
+/// One captured picture before it is saved: the wide original (unmarked), the region the card shows from it, and
+/// where the brushed words are.
+struct CapturedScreenshotPart: Equatable {
+    let originalPNG: Data
+    let cropRect: NormalizedCropRect
+    let highlights: [NormalizedCropRect]
+}
+
 struct LookupResult: Equatable {
     let queryWord: String
     let lemma: String
@@ -19,7 +27,10 @@ struct LookupResult: Equatable {
     let sourceName: String
     let contextSentence: String
     let sourceApp: String
+    /// The finished card image (every part combined)
     let screenshotPNGData: Data?
+    /// The pictures `screenshotPNGData` was made from, kept so the card can be re-cropped later
+    let screenshotParts: [CapturedScreenshotPart]
 
     init(
         queryWord: String,
@@ -32,7 +43,8 @@ struct LookupResult: Equatable {
         sourceName: String,
         contextSentence: String,
         sourceApp: String,
-        screenshotPNGData: Data?
+        screenshotPNGData: Data?,
+        screenshotParts: [CapturedScreenshotPart] = []
     ) {
         self.queryWord = queryWord
         self.lemma = lemma
@@ -45,6 +57,7 @@ struct LookupResult: Equatable {
         self.contextSentence = contextSentence
         self.sourceApp = sourceApp
         self.screenshotPNGData = screenshotPNGData
+        self.screenshotParts = screenshotParts
     }
 
     var primaryPartOfSpeech: String {
@@ -77,7 +90,7 @@ struct LookupResult: Equatable {
         return meanings.flatMap { $0.examples }.first ?? ""
     }
 
-    func toSavedWord(screenshotFilename: String? = nil) -> SavedWord {
+    func toSavedWord(screenshotFilename: String?, parts: [ScreenshotPart]) -> SavedWord {
         SavedWord(
             word: queryWord,
             lemma: lemma,
@@ -90,6 +103,8 @@ struct LookupResult: Equatable {
             tags: defaultTags,
             sourceApp: sourceApp,
             screenshotFilename: screenshotFilename,
+            screenshotParts: parts.isEmpty ? nil : parts,
+            screenshotLayout: parts.count > 1 ? .stacked : nil,
             createdAt: Date(),
             exportedToAnki: false
         )

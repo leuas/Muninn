@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import SwiftUI
 
 @main
@@ -22,11 +23,20 @@ final class ScreenOverlayPanel: NSPanel {
     override var canBecomeMain: Bool { true }
 }
 
+/// The look-up mode tray: its buttons work, but it never takes keyboard focus from the app being read.
+final class SessionTrayPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var lookupPanel: FloatingLookupPanel?
     private var ocrOverlayPanel: ScreenOverlayPanel?
+    private var overlayViewModel: ScreenOCROverlayViewModel?
+    private var overlayKeyMonitor: Any?
     private var collectionWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var outsideClickMonitor: Any?
@@ -41,6 +51,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        WordStore.shared.flushPendingSave()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         setupMenuBar()
@@ -48,6 +62,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         SettingsStore.shared.onHotkeyChanged = { [weak self] newConfig in
             self?.registerHotkey(newConfig)
+        }
+        SettingsStore.shared.onBrushHotkeyChanged = { [weak self] newConfig in
+            self?.registerBrushHotkey(newConfig)
+        }
+
+        // The Collection / Settings windows becoming active (or not) decides who gets Return/Esc in look-up mode
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateSessionKeys() }
+            }
         }
 
         popupViewModel.onLayoutChange = { [weak self] expanded in
@@ -67,7 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // so the first lookup after restarting is just as fast as subsequent ones.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.ensureLookupPanel(expanded: true)
-            TextCaptureService.shared.warmUpOCR()
+            TextCaptureService.shared.warmUpOCR(wordLanguage: SettingsStore.shared.targetLanguage)
             DictionaryService.shared.warmUp()
         }
     }
@@ -138,12 +162,291 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupGlobalHotkey() {
         registerHotkey(SettingsStore.shared.hotkey)
+        registerBrushHotkey(SettingsStore.shared.brushHotkey)
     }
 
     private func registerHotkey(_ config: HotkeyConfig) {
-        hotkeyManager.register(config: config) { [weak self] in
+        hotkeyManager.register(.lookup, config: config, onPress: { [weak self] in
             self?.handleGlobalShortcutTriggered()
+        })
+    }
+
+    private func registerBrushHotkey(_ config: HotkeyConfig) {
+        hotkeyManager.register(
+            .brushPen,
+            config: config,
+            onPress: { [weak self] in self?.brushPenPressed() },
+            onRelease: { [weak self] in self?.brushPenReleased() }
+        )
+    }
+
+    // MARK: - Brush shortcut: hold the modifiers (⌃⌥) for brush mode, hold the key (D) to paint
+    //
+    // The first press of the full shortcut freezes the screen and shows the brush. While the modifiers stay held,
+    // the key works as a pen: down paints along the pointer, up pauses so you can move elsewhere and add another
+    // stroke. Releasing the modifiers turns the brushed words into a clip of the current look-up session (below).
+    // Brush mode starts on the key rather than on the bare modifiers, which other apps use for their own shortcuts.
+
+    private var brushPenIsDown = false
+    private var brushCaptureTask: Task<Void, Never>?
+    private var brushTracker: Timer?
+
+    /// Whether the brush shortcut's modifiers are still held, read from the live keyboard state.
+    private var brushModeHeld: Bool {
+        SettingsStore.shared.brushHotkey.modifiersHeld(in: NSEvent.modifierFlags)
+    }
+
+    private func brushPenPressed() {
+        brushPenIsDown = true
+        if let vm = overlayViewModel, vm.mode == .brushShortcut {
+            vm.setPen(down: true)
+        } else if brushCaptureTask == nil {
+            startBrush()
         }
+    }
+
+    private func brushPenReleased() {
+        brushPenIsDown = false
+        if let vm = overlayViewModel, vm.mode == .brushShortcut {
+            vm.setPen(down: false)
+        }
+    }
+
+    private func startBrush() {
+        activeCaptureTask?.cancel()
+        hideLookupPanel()
+        hideOCROverlay()
+        // Keep the look-up mode outline and tray out of the frozen frame
+        hideSessionChrome()
+
+        brushCaptureTask = Task { @MainActor [weak self] in
+            let shot = await TextCaptureService.shared.captureFullScreen()
+            guard let self else { return }
+            self.brushCaptureTask = nil
+            // No Screen Recording permission, or brush mode was already let go
+            guard let shot, self.brushModeHeld else {
+                self.showSessionChrome()
+                return
+            }
+
+            let vm = ScreenOCROverlayViewModel(
+                mode: .brushShortcut,
+                image: shot.image,
+                screenFrame: shot.screenFrame,
+                sourceApp: shot.sourceApp
+            )
+            self.presentOverlay(vm)
+            vm.trackPointer(atScreenPoint: NSEvent.mouseLocation)
+            vm.setPen(down: self.brushPenIsDown)
+            self.startBrushTracking(vm)
+        }
+    }
+
+    /// Follows the pointer and watches the modifiers ~120 times a second while brushing. Reading the live state,
+    /// rather than waiting for events, works whichever app the mouse and keyboard events are routed to.
+    private func startBrushTracking(_ vm: ScreenOCROverlayViewModel) {
+        stopBrushTracking()
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self, weak vm] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard let vm, self.overlayViewModel === vm, !vm.isCommitting else {
+                    self.stopBrushTracking()
+                    return
+                }
+                if self.brushModeHeld {
+                    vm.trackPointer(atScreenPoint: NSEvent.mouseLocation)
+                } else {
+                    self.finishBrush(vm)
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        brushTracker = timer
+    }
+
+    private func stopBrushTracking() {
+        brushTracker?.invalidate()
+        brushTracker = nil
+    }
+
+    /// The modifiers were released: read the brushed words (waiting for accurate OCR) and add them as a clip.
+    private func finishBrush(_ vm: ScreenOCROverlayViewModel) {
+        stopBrushTracking()
+        vm.setPen(down: false)
+        guard vm.hasStrokes else {
+            hideOCROverlay()
+            showSessionChrome()
+            return
+        }
+
+        vm.isCommitting = true
+        Task { @MainActor [weak self] in
+            let picked = await vm.finalSelection(clickAt: nil)
+            guard let self, self.overlayViewModel === vm else { return } // cancelled meanwhile
+            self.hideOCROverlay()
+            if let clip = TextCaptureService.shared.captureSelectionFromOverlay(
+                selectedBoxes: picked,
+                allWords: vm.words,
+                fullImage: vm.image,
+                screenFrame: vm.screenFrame,
+                sourceApp: vm.sourceApp,
+                includeScreenshot: SettingsStore.shared.captureScreenshotOnLookup
+            ) {
+                self.addClip(clip)
+            }
+            self.showSessionChrome()
+        }
+    }
+
+    // MARK: - Look-up session: several brushes, one card
+    //
+    // After a brush, look-up mode stays on: a thin outline glows around the screen, the menu bar icon turns the accent
+    // color and a tray lists the clips. Nothing covers the content and none of it takes clicks or focus, so a video
+    // player keeps the mouse and Space. Brushing again adds clips — e.g. the rest of a sentence from the next
+    // subtitle frame. Return translates every clip as one phrase and saves one card with the pictures stacked;
+    // Esc discards. Return and Esc are taken system-wide while the session is open, except while a Muninn window is
+    // in use (see `updateSessionKeys`).
+
+    private var brushSession: BrushSession?
+    private var sessionOutlinePanel: NSPanel?
+    private var sessionTrayPanel: NSPanel?
+    private var sessionKeysRegistered = false
+
+    private func addClip(_ captured: CapturedContext) {
+        if brushSession == nil {
+            brushSession = BrushSession(screenFrame: captured.screenFrame)
+            statusItem?.button?.contentTintColor = .controlAccentColor
+            updateSessionKeys()
+        }
+        brushSession?.add(captured)
+    }
+
+    private func removeClip(_ id: BrushSession.Clip.ID) {
+        brushSession?.remove(id)
+        if brushSession?.isEmpty == true {
+            endSession()
+        } else {
+            layoutSessionTray()
+        }
+    }
+
+    private func saveSession() {
+        guard overlayViewModel == nil, let session = brushSession,
+              let captured = session.capturedContext(includeScreenshot: SettingsStore.shared.captureScreenshotOnLookup)
+        else { return }
+        endSession()
+        popupViewModel.performLookup(captured: captured, saveToCollection: true)
+        showLookupPanel(near: captured.cursorLocation, expanded: true)
+    }
+
+    private func endSession() {
+        sessionOutlinePanel?.orderOut(nil)
+        sessionTrayPanel?.orderOut(nil)
+        sessionOutlinePanel = nil
+        sessionTrayPanel = nil
+        brushSession = nil
+        statusItem?.button?.contentTintColor = nil
+        updateSessionKeys()
+    }
+
+    /// Esc: closes the brush in progress if there is one (the session stays), otherwise discards the session.
+    private func escapePressed() {
+        if overlayViewModel != nil {
+            hideOCROverlay()
+            showSessionChrome()
+        } else {
+            endSession()
+        }
+    }
+
+    /// Return/Esc belong to the session only while it is open and no Muninn window is in use: the lookup popup is
+    /// showing, or the Collection or Settings window is the active one. In those, the keys work as usual — Return
+    /// looks up what you typed, Esc closes the popup — and the session keeps its clips. Call whenever any of that
+    /// changes.
+    private func updateSessionKeys() {
+        let muninnWindowInUse = (lookupPanel?.isVisible ?? false)
+            || collectionWindow?.isKeyWindow == true
+            || settingsWindow?.isKeyWindow == true
+        let wanted = brushSession != nil && !muninnWindowInUse
+        guard wanted != sessionKeysRegistered else { return }
+        sessionKeysRegistered = wanted
+
+        if wanted {
+            let save: () -> Void = { [weak self] in self?.saveSession() }
+            hotkeyManager.register(.sessionSave, config: .sessionReturn, onPress: save)
+            hotkeyManager.register(.sessionSaveKeypad, config: .sessionKeypadEnter, onPress: save)
+            hotkeyManager.register(.sessionCancel, config: .sessionEscape, onPress: { [weak self] in self?.escapePressed() })
+        } else {
+            for slot in [GlobalHotkeyManager.Slot.sessionSave, .sessionSaveKeypad, .sessionCancel] {
+                hotkeyManager.unregister(slot)
+            }
+        }
+    }
+
+    private func hideSessionChrome() {
+        sessionOutlinePanel?.orderOut(nil)
+        sessionTrayPanel?.orderOut(nil)
+    }
+
+    private func showSessionChrome() {
+        guard let session = brushSession, !session.isEmpty else { return }
+
+        if sessionOutlinePanel == nil {
+            let outline = NSPanel(
+                contentRect: session.screenFrame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            outline.backgroundColor = .clear
+            outline.isOpaque = false
+            outline.hasShadow = false
+            outline.ignoresMouseEvents = true
+            // Above normal app windows, below Muninn's popup and tray
+            outline.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1)
+            outline.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            outline.contentView = NSHostingView(rootView: SessionScreenOutlineView())
+            sessionOutlinePanel = outline
+        }
+
+        if sessionTrayPanel == nil {
+            let tray = SessionTrayPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 520, height: 120),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            tray.backgroundColor = .clear
+            tray.isOpaque = false
+            tray.hasShadow = true
+            tray.level = .floating
+            tray.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            tray.contentView = ScreenOverlayHostingView(
+                rootView: BrushSessionTrayView(
+                    session: session,
+                    onRemoveClip: { [weak self] id in self?.removeClip(id) },
+                    onSave: { [weak self] in self?.saveSession() },
+                    onDiscard: { [weak self] in self?.endSession() }
+                )
+            )
+            sessionTrayPanel = tray
+        }
+
+        sessionOutlinePanel?.setFrame(session.screenFrame, display: false)
+        sessionOutlinePanel?.orderFrontRegardless()
+        layoutSessionTray()
+        sessionTrayPanel?.orderFrontRegardless()
+    }
+
+    /// Sizes the tray to its content and centers it at the top of the session's screen.
+    private func layoutSessionTray() {
+        guard let tray = sessionTrayPanel, let content = tray.contentView, let session = brushSession else { return }
+        content.layoutSubtreeIfNeeded()
+        let size = content.fittingSize
+        let screen = NSScreen.screens.first { $0.frame == session.screenFrame }
+        let visible = screen?.visibleFrame ?? session.screenFrame
+        let origin = NSPoint(x: visible.midX - size.width / 2, y: visible.maxY - size.height - 12)
+        tray.setFrame(NSRect(origin: origin, size: size), display: true)
     }
 
     private func handleGlobalShortcutTriggered() {
@@ -167,12 +470,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             if !captured.screenOCRWords.isEmpty, let fullImage = captured.fullScreenImage {
-                self.showOCROverlay(
-                    words: captured.screenOCRWords,
-                    fullImage: fullImage,
+                self.presentOverlay(ScreenOCROverlayViewModel(
+                    mode: .scan,
+                    image: fullImage,
                     screenFrame: captured.screenFrame,
-                    sourceApp: captured.sourceApp
-                )
+                    sourceApp: captured.sourceApp,
+                    words: captured.screenOCRWords
+                ))
                 return
             }
 
@@ -189,12 +493,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? await Task.sleep(nanoseconds: 120_000_000)
             let captured = await TextCaptureService.shared.scanFullScreenNow()
             if !captured.screenOCRWords.isEmpty, let fullImage = captured.fullScreenImage {
-                self.showOCROverlay(
-                    words: captured.screenOCRWords,
-                    fullImage: fullImage,
+                self.presentOverlay(ScreenOCROverlayViewModel(
+                    mode: .scan,
+                    image: fullImage,
                     screenFrame: captured.screenFrame,
-                    sourceApp: captured.sourceApp
-                )
+                    sourceApp: captured.sourceApp,
+                    words: captured.screenOCRWords
+                ))
             } else {
                 self.popupViewModel.performLookup(captured: captured)
                 self.showLookupPanel(near: captured.cursorLocation, expanded: false)
@@ -202,14 +507,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: - Full-Screen Interactive OCR Overlay
+    // MARK: - Full-Screen Word Overlay (click a word, or brush across words)
 
-    private func showOCROverlay(words: [RecognizedWordBox], fullImage: CGImage, screenFrame: CGRect, sourceApp: String) {
+    private func presentOverlay(_ vm: ScreenOCROverlayViewModel) {
         hideOCROverlay()
 
+        // Non-activating, so the app you were reading keeps focus (and its text selection) underneath.
         let panel = ScreenOverlayPanel(
-            contentRect: screenFrame,
-            styleMask: [.borderless],
+            contentRect: vm.screenFrame,
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -219,52 +525,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.hasShadow = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let overlayVM = ScreenOCROverlayViewModel(words: words, cgImage: fullImage, screenFrame: screenFrame)
-        let host = NSHostingView(
+        let host = ScreenOverlayHostingView(
             rootView: ScreenOCROverlayView(
-                vm: overlayVM,
-                onSelectWord: { [weak self] box in
-                    guard let self else { return }
-                    self.hideOCROverlay()
-                    let clickPoint = NSPoint(x: box.screenRect.midX, y: box.screenRect.midY)
-                    let fullContext = TextCaptureService.shared.buildSurroundingContext(around: box, in: words)
-                    let shotPNG = SettingsStore.shared.captureScreenshotOnLookup
-                        ? TextCaptureService.shared.cropPNG(
-                            from: fullImage,
-                            screenFrame: screenFrame,
-                            around: clickPoint,
-                            highlightRect: box.screenRect
-                        )
-                        : nil
-                    let ctx = CapturedContext(
-                        word: box.word,
-                        contextSentence: fullContext,
-                        sourceApp: sourceApp,
-                        screenshotPNGData: shotPNG,
-                        cursorLocation: clickPoint,
-                        usedOCR: true,
-                        screenOCRWords: words,
-                        fullScreenImage: fullImage,
-                        screenFrame: screenFrame
-                    )
-                    self.popupViewModel.performLookup(captured: ctx)
-                    self.showLookupPanel(near: clickPoint, expanded: true)
+                vm: vm,
+                onClick: { [weak self, weak vm] point in
+                    guard let self, let vm else { return }
+                    if vm.word(at: point) == nil {
+                        self.hideOCROverlay()
+                    } else {
+                        self.commitOverlay(vm, clickAt: point)
+                    }
+                },
+                onCommitBrush: { [weak self, weak vm] in
+                    guard let self, let vm else { return }
+                    self.commitOverlay(vm, clickAt: nil)
                 },
                 onCancel: { [weak self] in
-                    self?.hideOCROverlay()
+                    self?.escapePressed()
                 }
             )
         )
+        // The brush cursor belongs to the brush shortcut; the word picker keeps the normal pointer
+        host.cursor = vm.mode == .brushShortcut ? .brush : nil
         panel.contentView = host
-        panel.setFrame(screenFrame, display: true)
+        panel.setFrame(vm.screenFrame, display: true)
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        self.ocrOverlayPanel = panel
+        panel.invalidateCursorRects(for: host)
+        ocrOverlayPanel = panel
+        overlayViewModel = vm
+        installOverlayKeyMonitor()
+        vm.startRecognition()
+    }
+
+    /// Looks up what was picked on the overlay. A click looks up one word; a brush selection is looked up,
+    /// translated and saved to the collection.
+    private func commitOverlay(_ vm: ScreenOCROverlayViewModel, clickAt clickPoint: CGPoint?) {
+        guard overlayViewModel === vm, !vm.isCommitting else { return }
+
+        vm.isCommitting = true
+        Task { @MainActor [weak self] in
+            let picked = await vm.finalSelection(clickAt: clickPoint)
+            guard let self, self.overlayViewModel === vm else { return } // cancelled meanwhile
+            self.hideOCROverlay()
+            guard let ctx = TextCaptureService.shared.captureSelectionFromOverlay(
+                selectedBoxes: picked,
+                allWords: vm.words,
+                fullImage: vm.image,
+                screenFrame: vm.screenFrame,
+                sourceApp: vm.sourceApp,
+                includeScreenshot: SettingsStore.shared.captureScreenshotOnLookup
+            ) else { return }
+            self.popupViewModel.performLookup(captured: ctx, saveToCollection: clickPoint == nil)
+            self.showLookupPanel(near: ctx.cursorLocation, expanded: true)
+        }
     }
 
     private func hideOCROverlay() {
+        stopBrushTracking()
+        overlayViewModel?.cancelRecognition()
+        overlayViewModel = nil
         ocrOverlayPanel?.orderOut(nil)
         ocrOverlayPanel = nil
+        if let monitor = overlayKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            overlayKeyMonitor = nil
+        }
+    }
+
+    /// Esc closes the overlay, even while the brush shortcut's modifiers are held.
+    private func installOverlayKeyMonitor() {
+        if let monitor = overlayKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        overlayKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == UInt16(kVK_Escape) else { return event }
+            self?.escapePressed()
+            return nil
+        }
     }
 
     // MARK: - Floating Dictionary Popup
@@ -326,6 +663,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.makeKeyAndOrderFront(nil)
 
         installOutsideClickMonitor()
+        updateSessionKeys()
     }
 
     private func positionPanel(_ panel: NSPanel, near point: NSPoint, expanded: Bool) {
@@ -358,6 +696,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSEvent.removeMonitor(monitor)
             outsideClickMonitor = nil
         }
+        updateSessionKeys()
     }
 
     private func installOutsideClickMonitor() {

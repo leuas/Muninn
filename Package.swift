@@ -21,7 +21,9 @@ let package = Package(
                 .linkedFramework("Vision"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("NaturalLanguage"),
-                .linkedFramework("CoreServices")
+                .linkedFramework("CoreServices"),
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("Security")
             ]
         )
     ]

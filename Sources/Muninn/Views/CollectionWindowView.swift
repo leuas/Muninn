@@ -1,5 +1,7 @@
 import AppKit
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum WordFilter: String, CaseIterable, Identifiable {
     case all = "All"
@@ -9,6 +11,7 @@ enum WordFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+@MainActor
 final class CollectionViewModel: ObservableObject {
     static let shared = CollectionViewModel()
 
@@ -26,9 +29,42 @@ final class CollectionViewModel: ObservableObject {
     @Published var editorDraft: SavedWord?
     @Published var showExportSheet: Bool = false
     @Published var showAddManualSheet: Bool = false
+    @Published var showScreenshotEditor: Bool = false
     @Published var manualWordText: String = ""
+    @Published var screenshotNotice: String?
 
     let exportVM = ExportSheetViewModel()
+    let screenshotEditorVM = ScreenshotEditorViewModel()
+
+    func openScreenshotEditor(for word: SavedWord) {
+        guard screenshotEditorVM.load(word) else {
+            screenshotNotice = "This card's screenshot files are missing."
+            return
+        }
+        showScreenshotEditor = true
+    }
+
+    func applyScreenshotEdit(parts: [ScreenshotPart], layout: ScreenshotLayout, png: Data) {
+        guard let wordID = screenshotEditorVM.wordID else { return }
+        if let updated = WordStore.shared.applyScreenshotEdit(for: wordID, parts: parts, layout: layout, renderedPNG: png) {
+            editorDraft = updated
+            screenshotNotice = nil
+        }
+    }
+
+    func applyNewScreenshotData(_ pngData: Data, for wordID: UUID) {
+        if let updated = WordStore.shared.replaceScreenshot(for: wordID, with: pngData) {
+            editorDraft = updated
+            screenshotNotice = nil
+        }
+    }
+
+    func removeScreenshot(for wordID: UUID) {
+        if let updated = WordStore.shared.removeScreenshot(for: wordID) {
+            editorDraft = updated
+            screenshotNotice = nil
+        }
+    }
 
     func saveDraft(_ updated: SavedWord) {
         WordStore.shared.update(updated)
@@ -48,20 +84,23 @@ struct CollectionWindowView: View {
     var onOpenSettings: () -> Void
 
     private var filteredWords: [SavedWord] {
-        store.words.filter { item in
+        let query = vm.searchText
+        func matches(_ text: String) -> Bool {
+            text.range(of: query, options: .caseInsensitive) != nil
+        }
+        return store.words.filter { item in
             switch vm.filter {
             case .all: break
             case .unexported: if item.exportedToAnki { return false }
             case .exported: if !item.exportedToAnki { return false }
             }
 
-            if vm.searchText.isEmpty { return true }
-            let q = vm.searchText.lowercased()
-            return item.word.lowercased().contains(q)
-                || item.definition.lowercased().contains(q)
-                || item.translation.lowercased().contains(q)
-                || item.contextSentence.lowercased().contains(q)
-                || item.tags.contains(where: { $0.lowercased().contains(q) })
+            if query.isEmpty { return true }
+            return matches(item.word)
+                || matches(item.definition)
+                || matches(item.translation)
+                || matches(item.contextSentence)
+                || item.tags.contains(where: matches)
         }
     }
 
@@ -75,6 +114,8 @@ struct CollectionWindowView: View {
     }
 
     var body: some View {
+        // Filtered once per render; the editor re-renders this view on every keystroke.
+        let groups = groupedWords
         NavigationSplitView {
             VStack(spacing: 0) {
                 VStack(spacing: 8) {
@@ -99,7 +140,7 @@ struct CollectionWindowView: View {
 
                 Divider()
 
-                if filteredWords.isEmpty {
+                if groups.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "book.closed")
                             .font(.system(size: 32))
@@ -115,7 +156,7 @@ struct CollectionWindowView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List(selection: $vm.selectedWordID) {
-                        ForEach(groupedWords, id: \.0) { groupTitle, items in
+                        ForEach(groups, id: \.0) { groupTitle, items in
                             Section(groupTitle) {
                                 ForEach(items) { item in
                                     HStack {
@@ -237,6 +278,18 @@ struct CollectionWindowView: View {
             .padding(20)
             .frame(width: 340)
         }
+        .sheet(isPresented: $vm.showScreenshotEditor) {
+            ScreenshotEditorSheet(
+                vm: vm.screenshotEditorVM,
+                onApply: { parts, layout, png in
+                    vm.applyScreenshotEdit(parts: parts, layout: layout, png: png)
+                    vm.showScreenshotEditor = false
+                },
+                onCancel: {
+                    vm.showScreenshotEditor = false
+                }
+            )
+        }
         .frame(minWidth: 820, minHeight: 580)
     }
 
@@ -272,6 +325,7 @@ private struct WordEditorDetailView: View {
 
     var body: some View {
         if let draft = vm.editorDraft {
+            let screenshot = WordStore.shared.screenshotImage(for: draft)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {
@@ -291,11 +345,56 @@ private struct WordEditorDetailView: View {
                         }
                     }
 
-                    if let image = WordStore.shared.screenshotImage(for: draft) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Captured Screenshot (Highlighted Word)")
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(draft.pictureParts.count > 1 ? "Captured Screenshots (\(draft.pictureParts.count))" : "Captured Screenshot")
                                 .font(.caption.weight(.semibold))
                                 .foregroundColor(.secondary)
+                            Spacer()
+                            if screenshot != nil {
+                                Button {
+                                    vm.openScreenshotEditor(for: draft)
+                                } label: {
+                                    Label("Edit", systemImage: "crop")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            Button {
+                                pickReplacementImage(for: draft.id)
+                            } label: {
+                                Label("Replace…", systemImage: "photo")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button {
+                                pasteImageFromClipboard(for: draft.id)
+                            } label: {
+                                Label("Paste", systemImage: "doc.on.clipboard")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            if screenshot != nil {
+                                Button(role: .destructive) {
+                                    vm.removeScreenshot(for: draft.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("Remove screenshot")
+                            }
+                        }
+
+                        if let notice = vm.screenshotNotice {
+                            Text(notice)
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        }
+
+                        if let image = screenshot {
                             Image(nsImage: image)
                                 .resizable()
                                 .scaledToFit()
@@ -356,5 +455,39 @@ private struct WordEditorDetailView: View {
                         .stroke(Color.primary.opacity(0.15), lineWidth: 1)
                 )
         }
+    }
+
+    private func pickReplacementImage(for wordID: UUID) {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Replacement Screenshot"
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK,
+              let url = panel.url,
+              let nsImage = NSImage(contentsOf: url),
+              let pngData = encodeImageAsPNG(nsImage) else {
+            return
+        }
+        vm.applyNewScreenshotData(pngData, for: wordID)
+    }
+
+    private func pasteImageFromClipboard(for wordID: UUID) {
+        let pb = NSPasteboard.general
+        if let nsImage = NSImage(pasteboard: pb), let pngData = encodeImageAsPNG(nsImage) {
+            vm.applyNewScreenshotData(pngData, for: wordID)
+            return
+        }
+        if let tiff = pb.data(forType: .tiff),
+           let nsImage = NSImage(data: tiff),
+           let pngData = encodeImageAsPNG(nsImage) {
+            vm.applyNewScreenshotData(pngData, for: wordID)
+            return
+        }
+        vm.screenshotNotice = "No image found on the clipboard."
+    }
+
+    private func encodeImageAsPNG(_ image: NSImage) -> Data? {
+        image.cgImage(forProposedRect: nil, context: nil, hints: nil).flatMap(ScreenshotCompositor.pngData)
     }
 }

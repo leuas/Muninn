@@ -2,22 +2,37 @@ import AppKit
 import ApplicationServices
 import Foundation
 import ImageIO
+import ScreenCaptureKit
 import Vision
 
 struct RecognizedWordBox: Identifiable, Equatable {
     let id = UUID()
     let word: String
+    /// Full OCR line text this word was read from
     let sentence: String
     /// Bounding box in AppKit screen coordinates (bottom-left origin)
     let screenRect: CGRect
     /// Second bounding box when a hyphenated word wraps across two lines (e.g. "bar-" + "coded")
     let secondaryRect: CGRect?
+    /// Index of the OCR line within one recognition pass (only comparable between words of the same pass)
+    let lineID: Int
+    /// Raw token range inside `sentence`, used to rebuild brushed phrases with their original punctuation
+    let rangeInLine: NSRange
 
-    init(word: String, sentence: String, screenRect: CGRect, secondaryRect: CGRect? = nil) {
+    init(
+        word: String,
+        sentence: String,
+        screenRect: CGRect,
+        secondaryRect: CGRect? = nil,
+        lineID: Int,
+        rangeInLine: NSRange
+    ) {
         self.word = word
         self.sentence = sentence
         self.screenRect = screenRect
         self.secondaryRect = secondaryRect
+        self.lineID = lineID
+        self.rangeInLine = rangeInLine
     }
 }
 
@@ -26,42 +41,214 @@ struct CapturedContext {
     let contextSentence: String
     let sourceApp: String
     let screenshotPNGData: Data?
+    /// The pictures `screenshotPNGData` was made from (wide original + crop), for re-cropping in the collection
+    let screenshotParts: [CapturedScreenshotPart]
     let cursorLocation: NSPoint
     let usedOCR: Bool
-    /// Populated when no word is directly under the cursor so the user can click any word on screen
+    /// Populated when no word is directly under the cursor so the user can click or drag across words on screen
     let screenOCRWords: [RecognizedWordBox]
     let fullScreenImage: CGImage?
     let screenFrame: CGRect
+
+    init(
+        word: String,
+        contextSentence: String,
+        sourceApp: String,
+        screenshotPNGData: Data?,
+        screenshotParts: [CapturedScreenshotPart] = [],
+        cursorLocation: NSPoint,
+        usedOCR: Bool,
+        screenOCRWords: [RecognizedWordBox],
+        fullScreenImage: CGImage?,
+        screenFrame: CGRect
+    ) {
+        self.word = word
+        self.contextSentence = contextSentence
+        self.sourceApp = sourceApp
+        self.screenshotPNGData = screenshotPNGData
+        self.screenshotParts = screenshotParts
+        self.cursorLocation = cursorLocation
+        self.usedOCR = usedOCR
+        self.screenOCRWords = screenOCRWords
+        self.fullScreenImage = fullScreenImage
+        self.screenFrame = screenFrame
+    }
 }
 
-final class TextCaptureService {
+/// Safe to use from any thread: its only mutable state (the display cache and the accurate-OCR flag) is behind locks.
+final class TextCaptureService: @unchecked Sendable {
     static let shared = TextCaptureService()
 
-    private init() {}
+    private let displayCacheLock = NSLock()
+    private var cachedDisplays: [CGDirectDisplayID: SCDisplay] = [:]
+    private var cachedOwnApp: SCRunningApplication?
 
-    /// Pre-loads Apple Vision OCR models on the Neural Engine/GPU in the background at app launch
-    /// so the very first shortcut lookup doesn't hit a 1.5–3s cold-start stall.
-    func warmUpOCR() {
-        DispatchQueue.global(qos: .utility).async {
-            let colorSpace = CGColorSpaceCreateDeviceRGB()
+    // MARK: - Which accurate OCR to use
+    //
+    // Accurate OCR reads words and punctuation noticeably better than fast OCR. On some macOS versions Vision's newest
+    // accurate model fails on every request while the older one (English only) still works. Once a model has failed
+    // in a process, every accurate model fails for the rest of that process, so models are tested one per launch, in
+    // order, and the result is remembered per macOS build:
+    //   launch 1 tests the newest model; if it fails, that launch uses fast OCR and launch 2 tests the older one.
+    // A remembered model that later fails is re-tested (from a clean cache) on the next launch.
+
+    private struct AccurateOCRRecord: Codable {
+        var osBuild: String
+        /// The model that works, once found
+        var working: Int?
+        /// Models that failed their test on this build
+        var failed: [Int]
+    }
+
+    private let accurateOCRLock = NSLock()
+    /// `VNRecognizeTextRequestRevision…` in use for accurate OCR, or nil to use fast OCR. Set by `warmUpOCR`.
+    private var accurateRevision: Int?
+    private static let accurateRecordKey = "muninn.accurateOCR"
+    private static var osBuild: String { ProcessInfo.processInfo.operatingSystemVersionString }
+
+    var isAccurateOCRAvailable: Bool {
+        accurateOCRLock.withLock { accurateRevision != nil }
+    }
+
+    private var currentAccurateRevision: Int? {
+        accurateOCRLock.withLock { accurateRevision }
+    }
+
+    private static func loadAccurateRecord() -> AccurateOCRRecord {
+        if let data = UserDefaults.standard.data(forKey: accurateRecordKey),
+           let record = try? JSONDecoder().decode(AccurateOCRRecord.self, from: data),
+           record.osBuild == osBuild {
+            return record
+        }
+        return AccurateOCRRecord(osBuild: osBuild, working: nil, failed: [])
+    }
+
+    private static func saveAccurateRecord(_ record: AccurateOCRRecord) {
+        if let data = try? JSONEncoder().encode(record) {
+            UserDefaults.standard.set(data, forKey: accurateRecordKey)
+        }
+    }
+
+    /// A request with `revision` failed: use fast OCR for the rest of this launch (every accurate model fails once
+    /// one has), and if it was the remembered model, re-test it next launch.
+    private func accurateOCRFailed(revision: Int, _ error: Error) {
+        let wasInUse = accurateOCRLock.withLock { () -> Bool in
+            guard accurateRevision == revision else { return false }
+            accurateRevision = nil
+            return true
+        }
+        guard wasInUse else { return }
+        var record = Self.loadAccurateRecord()
+        if record.working == revision {
+            record.working = nil
+            Self.saveAccurateRecord(record)
+        }
+        NSLog("Muninn: accurate OCR (revision %d) failed (%@); using fast OCR until next launch", revision, error.localizedDescription)
+    }
+
+    /// Muninn's own cache of compiled Vision models. A compile that failed or was cut short (Muninn quit mid-way)
+    /// leaves empty entries that macOS then fails to load — for the older model too, which shares parts with the
+    /// newest — without ever recompiling, so each test starts from a clean cache. macOS keys this cache by bundle
+    /// identifier, or by program name when running unbundled (`swift run`).
+    private func clearCompiledModelCache() {
+        let owner = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        try? FileManager.default.removeItem(
+            at: caches.appendingPathComponent(owner).appendingPathComponent("com.apple.e5rt.e5bundlecache")
+        )
+    }
+
+    private static func makeTextRequest(accurateRevision: Int?, minimumTextHeight: Float) -> VNRecognizeTextRequest {
+        let request = VNRecognizeTextRequest()
+        if let accurateRevision {
+            request.recognitionLevel = .accurate
+            request.revision = accurateRevision
+            request.usesLanguageCorrection = true
+        } else {
+            request.recognitionLevel = .fast
+            request.usesLanguageCorrection = false
+        }
+        request.minimumTextHeight = minimumTextHeight
+        return request
+    }
+
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.clearDisplayCache()
+        }
+    }
+
+    /// Loads the accurate model in the background at launch so the first lookup doesn't pay for it, or — until one
+    /// is known to work on this macOS build — tests the next one (see "Which accurate OCR to use"). Loading or
+    /// compiling a model can take up to a minute on some systems and holds up every other Vision text request
+    /// meanwhile, so it is better done now than on the first ⌘D. Lookups use fast OCR until this finishes.
+    /// It needs an image with real text: on a blank image recognition stops early.
+    /// - Parameter wordLanguage: the language looked up words are in; the older model only reads English.
+    func warmUpOCR(wordLanguage: String) {
+        var candidates = [VNRecognizeTextRequestRevision3]
+        if wordLanguage.lowercased().contains("english") { candidates.append(VNRecognizeTextRequestRevision1) }
+        DispatchQueue.global(qos: .utility).async { [self] in
+            let width = 480, height = 64
             guard let ctx = CGContext(
                 data: nil,
-                width: 64,
-                height: 32,
+                width: width,
+                height: height,
                 bitsPerComponent: 8,
                 bytesPerRow: 0,
-                space: colorSpace,
+                space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
             ) else { return }
             ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 32))
-            guard let dummyImage = ctx.makeImage() else { return }
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: CTFontCreateWithName("Helvetica" as CFString, 32, nil),
+                .foregroundColor: CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+            ]
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: "Muninn remembers", attributes: attributes))
+            ctx.textPosition = CGPoint(x: 12, y: 20)
+            CTLineDraw(line, ctx)
+            guard let sample = ctx.makeImage() else { return }
 
-            let req = VNRecognizeTextRequest()
-            req.recognitionLevel = .accurate
-            req.usesLanguageCorrection = true
-            let handler = VNImageRequestHandler(cgImage: dummyImage, options: [:])
-            try? handler.perform([req])
+            func works(_ revision: Int) -> Bool {
+                let request = Self.makeTextRequest(accurateRevision: revision, minimumTextHeight: 0)
+                do {
+                    try VNImageRequestHandler(cgImage: sample, options: [:]).perform([request])
+                    return true
+                } catch {
+                    NSLog("Muninn: accurate OCR revision %d doesn't work here (%@)", revision, error.localizedDescription)
+                    return false
+                }
+            }
+
+            var record = Self.loadAccurateRecord()
+            if let working = record.working, candidates.contains(working) {
+                // Known to work on this macOS build: load it
+                if works(working) {
+                    accurateOCRLock.withLock { accurateRevision = working }
+                } else {
+                    record.working = nil // re-test next launch, from a clean cache
+                    Self.saveAccurateRecord(record)
+                }
+                return
+            }
+
+            guard let next = candidates.first(where: { !record.failed.contains($0) }) else {
+                return // none works on this build: fast OCR until macOS changes
+            }
+            clearCompiledModelCache()
+            if works(next) {
+                record.working = next
+                accurateOCRLock.withLock { accurateRevision = next }
+                NSLog("Muninn: using accurate OCR revision %d on %@", next, Self.osBuild)
+            } else {
+                record.failed.append(next)
+                NSLog("Muninn: fast OCR for this launch; the next accurate model is tested next launch")
+            }
+            Self.saveAccurateRecord(record)
         }
     }
 
@@ -83,6 +270,8 @@ final class TextCaptureService {
         let frontApp: String
         let screenFrame: CGRect
         let primaryScreenHeight: CGFloat
+        let displayID: CGDirectDisplayID?
+        let backingScale: CGFloat
     }
 
     @MainActor
@@ -92,11 +281,14 @@ final class TextCaptureService {
         let activeScreen = NSScreen.screens.first(where: { NSMouseInRect(cursor, $0.frame, false) }) ?? NSScreen.main
         let screenFrame = activeScreen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let primaryHeight = NSScreen.screens.first?.frame.height ?? screenFrame.height
+        let displayID = activeScreen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
         return ScreenSnapshot(
             cursor: cursor,
             frontApp: frontApp,
             screenFrame: screenFrame,
-            primaryScreenHeight: primaryHeight
+            primaryScreenHeight: primaryHeight,
+            displayID: displayID,
+            backingScale: activeScreen?.backingScaleFactor ?? 2
         )
     }
 
@@ -105,14 +297,13 @@ final class TextCaptureService {
         let cursor = snap.cursor
         let frontApp = snap.frontApp
         let screenFrame = snap.screenFrame
-        let primaryHeight = snap.primaryScreenHeight
 
         // 1. FAST PATH: Selected text via Accessibility (~2ms) or fast clipboard poll (~15-30ms)
         if mode == .selectionOnly || mode == .auto {
             if let axResult = captureViaAccessibility() {
                 let word = normalizeSelectedWord(axResult.selected)
                 if !word.isEmpty {
-                    let cropPNG = includeScreenshot ? captureContextScreenshot(around: cursor, screenFrame: screenFrame, primaryHeight: primaryHeight, highlightWord: word) : nil
+                    let cropPNG = includeScreenshot ? await captureContextScreenshot(around: cursor, on: snap) : nil
                     return CapturedContext(
                         word: word,
                         contextSentence: axResult.context,
@@ -131,7 +322,7 @@ final class TextCaptureService {
                 let word = normalizeSelectedWord(clipText)
                 if !word.isEmpty {
                     let context = clipText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let cropPNG = includeScreenshot ? captureContextScreenshot(around: cursor, screenFrame: screenFrame, primaryHeight: primaryHeight, highlightWord: word) : nil
+                    let cropPNG = includeScreenshot ? await captureContextScreenshot(around: cursor, on: snap) : nil
                     return CapturedContext(
                         word: word,
                         contextSentence: context.count > word.count ? context : "",
@@ -149,7 +340,7 @@ final class TextCaptureService {
 
         // 2. FAST CURSOR OCR: Capture full screen width x 480pt band around cursor so wide paragraphs & line-wrapped words (e.g. "bar-" + "coded") are never clipped at the left edge
         if mode == .ocrOnly || mode == .auto {
-            let stripH: CGFloat = min(480, screenFrame.height)
+            let stripH: CGFloat = min(640, screenFrame.height)
             let stripFrame = CGRect(
                 x: screenFrame.minX,
                 y: max(screenFrame.minY, min(screenFrame.maxY - stripH, cursor.y - stripH / 2.0)),
@@ -157,26 +348,28 @@ final class TextCaptureService {
                 height: stripH
             )
 
-            if let stripImg = captureRegionImage(cocoaRect: stripFrame, primaryHeight: primaryHeight) {
-                let ocrStripImg = downscaleForFastOCR(stripImg, maxDimension: 1800) ?? stripImg
+            if let stripImg = await captureRegionImage(cocoaRect: stripFrame, on: snap) {
+                let ocrStripImg = downscaleForFastOCR(stripImg, maxDimension: Self.ocrMaxDimension) ?? stripImg
                 let stripWords = await recognizeWords(in: ocrStripImg, regionFrame: stripFrame, fastMode: false)
                 if let hit = findWordUnderCursor(cursor: cursor, in: stripWords, maxDistance: 18.0) {
                     let fullContext = buildSurroundingContext(around: hit, in: stripWords)
-                    let smartRect = computeSmartCropRect(around: hit, in: stripWords, boundsFrame: stripFrame)
-                    let pngData = includeScreenshot
-                        ? cropRectPNG(
+                    var highlights = [hit.screenRect]
+                    if let sec = hit.secondaryRect { highlights.append(sec) }
+                    let bundle = includeScreenshot
+                        ? buildScreenshotBundle(
                             from: stripImg,
-                            screenFrame: stripFrame,
-                            cropCocoaRect: smartRect,
-                            highlightRect: hit.screenRect,
-                            secondaryHighlightRect: hit.secondaryRect
+                            imageFrame: stripFrame,
+                            targetBoxes: [hit],
+                            allWords: stripWords,
+                            highlightRects: highlights
                         )
                         : nil
                     return CapturedContext(
                         word: hit.word,
                         contextSentence: fullContext,
                         sourceApp: frontApp,
-                        screenshotPNGData: pngData,
+                        screenshotPNGData: bundle?.croppedPNG,
+                        screenshotParts: bundle.map { [$0.part] } ?? [],
                         cursorLocation: cursor,
                         usedOCR: true,
                         screenOCRWords: stripWords,
@@ -187,9 +380,8 @@ final class TextCaptureService {
             }
 
             // 3. FALLBACK: No word under cursor -> scan full screen (fast JPEG + downscaled 1x OCR ~300ms)
-            if let fullImg = captureRegionImage(cocoaRect: screenFrame, primaryHeight: primaryHeight) {
-                let ocrImg = downscaleForFastOCR(fullImg, maxDimension: 1800) ?? fullImg
-                let allWords = await recognizeWords(in: ocrImg, regionFrame: screenFrame, fastMode: true)
+            if let fullImg = await captureRegionImage(cocoaRect: screenFrame, on: snap) {
+                let allWords = await recognizeScreenWords(in: fullImg, screenFrame: screenFrame, accurate: false)
                 return CapturedContext(
                     word: "",
                     contextSentence: "",
@@ -217,81 +409,68 @@ final class TextCaptureService {
         )
     }
 
-    func scanFullScreenNow() async -> CapturedContext {
-        let snap = await snapshotScreenState()
-        let cursor = snap.cursor
-        let frontApp = snap.frontApp
-        let screenFrame = snap.screenFrame
-        let primaryHeight = snap.primaryScreenHeight
+    /// A frozen frame of the screen under the cursor, taken before any Muninn overlay is shown.
+    struct ScreenCapture {
+        let image: CGImage
+        let screenFrame: CGRect
+        let sourceApp: String
+        let cursor: NSPoint
+    }
 
-        guard let fullImg = captureRegionImage(cocoaRect: screenFrame, primaryHeight: primaryHeight) else {
+    func captureFullScreen() async -> ScreenCapture? {
+        let snap = await snapshotScreenState()
+        guard let image = await captureRegionImage(cocoaRect: snap.screenFrame, on: snap) else {
+            return nil
+        }
+        return ScreenCapture(image: image, screenFrame: snap.screenFrame, sourceApp: snap.frontApp, cursor: snap.cursor)
+    }
+
+    /// Captures are only shrunk for OCR beyond this size. Shrinking a 2560-px Retina screen to 1800 px made fast OCR
+    /// miss 9 of 315 words in small UI text, for a saving of 5 ms; this keeps laptop Retina screens at full resolution.
+    private static let ocrMaxDimension: CGFloat = 3000
+
+    /// Full-screen OCR. `accurate: false` (~60 ms) is for showing word boxes right away; `accurate: true` gets
+    /// spelling and punctuation right and is what brushed phrases are finally read from.
+    func recognizeScreenWords(in image: CGImage, screenFrame: CGRect, accurate: Bool) async -> [RecognizedWordBox] {
+        let ocrImg = downscaleForFastOCR(image, maxDimension: Self.ocrMaxDimension) ?? image
+        return await recognizeWords(in: ocrImg, regionFrame: screenFrame, fastMode: !accurate, minimumTextHeight: 0.008)
+    }
+
+    func scanFullScreenNow() async -> CapturedContext {
+        guard let shot = await captureFullScreen() else {
+            let snap = await snapshotScreenState()
             return CapturedContext(
                 word: "",
                 contextSentence: "",
-                sourceApp: frontApp,
+                sourceApp: snap.frontApp,
                 screenshotPNGData: nil,
-                cursorLocation: cursor,
+                cursorLocation: snap.cursor,
                 usedOCR: false,
                 screenOCRWords: [],
                 fullScreenImage: nil,
-                screenFrame: screenFrame
+                screenFrame: snap.screenFrame
             )
         }
 
-        let ocrImg = downscaleForFastOCR(fullImg, maxDimension: 1800) ?? fullImg
-        let allWords = await recognizeWords(in: ocrImg, regionFrame: screenFrame, fastMode: true)
+        let allWords = await recognizeScreenWords(in: shot.image, screenFrame: shot.screenFrame, accurate: false)
         return CapturedContext(
             word: "",
             contextSentence: "",
-            sourceApp: frontApp,
+            sourceApp: shot.sourceApp,
             screenshotPNGData: nil,
-            cursorLocation: cursor,
+            cursorLocation: shot.cursor,
             usedOCR: true,
             screenOCRWords: allWords,
-            fullScreenImage: fullImg,
-            screenFrame: screenFrame
+            fullScreenImage: shot.image,
+            screenFrame: shot.screenFrame
         )
     }
 
-    /// Crops a generous 960x480 context screenshot from fullImage and draws a crisp highlight box around highlightRect.
-    func cropPNG(
-        from fullImage: CGImage,
-        screenFrame: CGRect,
-        around cocoaPoint: NSPoint,
-        highlightRect: CGRect? = nil,
-        secondaryHighlightRect: CGRect? = nil,
-        width: CGFloat = 960,
-        height: CGFloat = 480
-    ) -> Data? {
-        let cropWPoints = min(width, screenFrame.width)
-        let cropHPoints = min(height, screenFrame.height)
-        let cropCocoaRect = CGRect(
-            x: max(screenFrame.minX, min(screenFrame.maxX - cropWPoints, cocoaPoint.x - cropWPoints / 2.0)),
-            y: max(screenFrame.minY, min(screenFrame.maxY - cropHPoints, cocoaPoint.y - cropHPoints / 2.0)),
-            width: cropWPoints,
-            height: cropHPoints
-        )
-
-        return cropRectPNG(
-            from: fullImage,
-            screenFrame: screenFrame,
-            cropCocoaRect: cropCocoaRect,
-            highlightRect: highlightRect,
-            secondaryHighlightRect: secondaryHighlightRect
-        )
-    }
-
-    func cropRectPNG(
-        from fullImage: CGImage,
-        screenFrame: CGRect,
-        cropCocoaRect: CGRect,
-        highlightRect: CGRect? = nil,
-        secondaryHighlightRect: CGRect? = nil
-    ) -> Data? {
+    /// The part of `fullImage` (which shows `screenFrame`) covering `cropCocoaRect`, both in AppKit screen points.
+    private func cropImage(_ fullImage: CGImage, screenFrame: CGRect, to cropCocoaRect: CGRect) -> CGImage? {
         let scaleX = CGFloat(fullImage.width) / max(screenFrame.width, 1)
         let scaleY = CGFloat(fullImage.height) / max(screenFrame.height, 1)
 
-        // CGImage.cropping uses top-left origin in pixels
         let pxX = (cropCocoaRect.minX - screenFrame.minX) * scaleX
         let pxY = (screenFrame.maxY - cropCocoaRect.maxY) * scaleY
         let pxW = cropCocoaRect.width * scaleX
@@ -303,9 +482,7 @@ final class TextCaptureService {
             width: min(pxW, CGFloat(fullImage.width) - max(0, pxX)),
             height: min(pxH, CGFloat(fullImage.height) - max(0, pxY))
         )
-
-        guard let cropped = fullImage.cropping(to: pixelCropRect) else { return nil }
-        return encodeHighlightedPNG(image: cropped, imageFrame: cropCocoaRect, highlightRect: highlightRect, secondaryHighlightRect: secondaryHighlightRect)
+        return fullImage.cropping(to: pixelCropRect)
     }
 
     /// Returns the horizontal column bounds (minX...maxX) of the paragraph containing `target`, filtering out sidebars.
@@ -380,7 +557,15 @@ final class TextCaptureService {
 
     /// Combines the clicked line with the line right above and below it in the SAME text column (filtering out sidebars).
     func buildSurroundingContext(around target: RecognizedWordBox, in allWords: [RecognizedWordBox]) -> String {
-        let targetMidY = target.screenRect.midY
+        buildSurroundingContext(spanning: [target], in: allWords)
+    }
+
+    /// Same as `buildSurroundingContext(around:in:)`, widened to cover every line the picked words sit on
+    /// (a brush stroke can span several lines).
+    func buildSurroundingContext(spanning targets: [RecognizedWordBox], in allWords: [RecognizedWordBox]) -> String {
+        guard let target = targets.first else { return "" }
+        let topMidY = targets.map(\.screenRect.midY).max() ?? target.screenRect.midY
+        let bottomMidY = targets.map(\.screenRect.midY).min() ?? target.screenRect.midY
         let lineHeight = max(target.screenRect.height, 16)
         let col = targetColumnBounds(for: target, in: allWords)
         let colTolerance = max(lineHeight * 3.0, 60.0)
@@ -388,7 +573,8 @@ final class TextCaptureService {
         var lineMap: [(midY: CGFloat, text: String)] = []
         var seen = Set<String>()
         for box in allWords {
-            let sameBand = abs(box.screenRect.midY - targetMidY) <= lineHeight * 1.9
+            let sameBand = box.screenRect.midY <= topMidY + lineHeight * 1.9
+                && box.screenRect.midY >= bottomMidY - lineHeight * 1.9
             let sameColumn = box.screenRect.minX >= (col.minX - colTolerance) && box.screenRect.maxX <= (col.maxX + colTolerance)
             if sameBand && sameColumn {
                 let trimmed = box.sentence.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -405,74 +591,245 @@ final class TextCaptureService {
             with: "$1-$2",
             options: .regularExpression
         )
-        return joined.isEmpty ? target.sentence : joined
+        return joined.isEmpty ? target.sentence.trimmingCharacters(in: .whitespacesAndNewlines) : joined
     }
 
-    // MARK: - Highlighted Screenshot Rendering
+    struct ScreenshotBundle {
+        /// The card image: the crop of the original with the brushed words marked
+        let croppedPNG: Data
+        /// The wide original, unmarked
+        let originalPNG: Data
+        let cropRect: NormalizedCropRect
+        let highlights: [NormalizedCropRect]
 
-    private func encodeHighlightedPNG(image: CGImage, imageFrame: CGRect, highlightRect: CGRect?, secondaryHighlightRect: CGRect? = nil) -> Data? {
-        guard let highlightRect else {
-            return encodePNG(image)
+        var part: CapturedScreenshotPart {
+            CapturedScreenshotPart(originalPNG: originalPNG, cropRect: cropRect, highlights: highlights)
+        }
+    }
+
+    /// Room the marker leaves around the words, in screen points
+    private static let markerPadding = CGSize(width: 3, height: 2)
+
+    /// Cuts a wide (~1080x560 pt) original around the picked words, unmarked, so the card can be re-cropped or zoomed
+    /// out later; picks a tight crop of it around the paragraph or phrase; and records where the words are so the
+    /// marker is drawn when the card image is rendered (here, and again after editing).
+    func buildScreenshotBundle(
+        from fullImage: CGImage,
+        imageFrame: CGRect,
+        targetBoxes: [RecognizedWordBox],
+        allWords: [RecognizedWordBox],
+        highlightRects: [CGRect]
+    ) -> ScreenshotBundle? {
+        guard let first = targetBoxes.first else { return nil }
+        var unionTarget = first.screenRect
+        for b in targetBoxes {
+            unionTarget = unionTarget.union(b.screenRect)
+            if let sec = b.secondaryRect { unionTarget = unionTarget.union(sec) }
         }
 
-        let w = image.width
-        let h = image.height
-        guard let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(
-                data: nil,
-                width: w,
-                height: h,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else {
-            return encodePNG(image)
+        // 1. Tight smart crop rect around the paragraph / phrase
+        var tightRect = computeSmartCropRect(around: first, in: allWords, boundsFrame: imageFrame)
+        if targetBoxes.count > 1 {
+            let expandedTarget = unionTarget.insetBy(dx: -26, dy: -22)
+            tightRect = tightRect.union(expandedTarget).intersection(imageFrame)
         }
 
-        // Draw original screenshot
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        // 2. Wide canvas centered on tightRect for later zoom-out / re-cropping
+        let wideW = min(max(tightRect.width + 360, 1080), imageFrame.width)
+        let wideH = min(max(tightRect.height + 280, 560), imageFrame.height)
+        let wideX = max(imageFrame.minX, min(imageFrame.maxX - wideW, tightRect.midX - wideW / 2.0))
+        let wideY = max(imageFrame.minY, min(imageFrame.maxY - wideH, tightRect.midY - wideH / 2.0))
+        let wideRect = CGRect(x: wideX, y: wideY, width: wideW, height: wideH)
 
-        // Map AppKit bottom-left highlight rects into CGContext bottom-left pixel coordinates
-        let scaleX = CGFloat(w) / max(imageFrame.width, 1)
-        let scaleY = CGFloat(h) / max(imageFrame.height, 1)
-        let padX = 5.0 * scaleX
-        let padY = 3.0 * scaleY
-
-        var rectsToDraw: [CGRect] = [highlightRect]
-        if let secondaryHighlightRect {
-            rectsToDraw.append(secondaryHighlightRect)
+        // Ensure tightRect stays inside wideRect
+        let clampedTight = tightRect.intersection(wideRect)
+        guard !clampedTight.isNull, clampedTight.width > 8, clampedTight.height > 8,
+              let wideImage = cropImage(fullImage, screenFrame: imageFrame, to: wideRect),
+              let originalPNG = encodePNG(wideImage) else {
+            return nil
         }
 
-        for targetRect in rectsToDraw {
-            let boxRect = CGRect(
-                x: (targetRect.minX - imageFrame.minX) * scaleX - padX,
-                y: (targetRect.minY - imageFrame.minY) * scaleY - padY,
-                width: targetRect.width * scaleX + padX * 2.0,
-                height: targetRect.height * scaleY + padY * 2.0
+        let crop = Self.normalize(clampedTight, in: wideRect)
+        let cropRect = NormalizedCropRect(
+            left: max(0.0, min(0.95, crop.left)),
+            right: max(0.05, min(1.0, crop.right)),
+            top: max(0.0, min(0.95, crop.top)),
+            bottom: max(0.05, min(1.0, crop.bottom))
+        )
+        let pad = Self.markerPadding
+        let highlights = highlightRects.map { Self.normalize($0.insetBy(dx: -pad.width, dy: -pad.height), in: wideRect) }
+
+        guard let croppedPNG = ScreenshotCompositor.renderPNG(
+            [ScreenshotCompositor.Piece(image: wideImage, cropRect: cropRect, highlights: highlights)],
+            layout: .stacked
+        ) else { return nil }
+        return ScreenshotBundle(croppedPNG: croppedPNG, originalPNG: originalPNG, cropRect: cropRect, highlights: highlights)
+    }
+
+    /// `rect` (AppKit screen points) as a fraction of `container`, measured from its top-left corner like images are.
+    private static func normalize(_ rect: CGRect, in container: CGRect) -> NormalizedCropRect {
+        NormalizedCropRect(
+            left: Double((rect.minX - container.minX) / max(container.width, 1)),
+            right: Double((rect.maxX - container.minX) / max(container.width, 1)),
+            top: Double((container.maxY - rect.maxY) / max(container.height, 1)),
+            bottom: Double((container.maxY - rect.minY) / max(container.height, 1))
+        )
+    }
+
+    /// Builds a CapturedContext from one or more words picked on the screen overlay (a click or a brush stroke).
+    func captureSelectionFromOverlay(
+        selectedBoxes: [RecognizedWordBox],
+        allWords: [RecognizedWordBox],
+        fullImage: CGImage,
+        screenFrame: CGRect,
+        sourceApp: String,
+        includeScreenshot: Bool
+    ) -> CapturedContext? {
+        guard !selectedBoxes.isEmpty else { return nil }
+
+        let ordered = Self.readingOrder(selectedBoxes)
+        let runs = Self.runs(of: ordered, in: allWords)
+        let phrase = Self.phraseText(runs: runs)
+        guard !phrase.isEmpty else { return nil }
+        // One highlight per run of adjacent words (plus the other half of a word split across lines)
+        var highlights: [CGRect] = []
+        var unionRect = ordered[0].screenRect
+        for run in runs {
+            let runRect = run.map(\.screenRect).reduce(run[0].screenRect) { $0.union($1) }
+            highlights.append(runRect)
+            unionRect = unionRect.union(runRect)
+            for sec in run.compactMap(\.secondaryRect) {
+                highlights.append(sec)
+                unionRect = unionRect.union(sec)
+            }
+        }
+
+        let fullContext = buildSurroundingContext(spanning: ordered, in: allWords)
+        let anchorPoint = NSPoint(x: unionRect.midX, y: unionRect.midY)
+        let bundle = includeScreenshot
+            ? buildScreenshotBundle(
+                from: fullImage,
+                imageFrame: screenFrame,
+                targetBoxes: ordered,
+                allWords: allWords,
+                highlightRects: highlights
             )
+            : nil
 
-            let radius = min(6.0 * scaleX, boxRect.height / 3.0)
-            let path = CGPath(roundedRect: boxRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-
-            // Translucent warm yellow highlight + crisp border (visible on both light and dark themes)
-            ctx.saveGState()
-            ctx.setFillColor(CGColor(red: 1.0, green: 0.84, blue: 0.0, alpha: 0.30))
-            ctx.addPath(path)
-            ctx.fillPath()
-
-            ctx.setStrokeColor(CGColor(red: 1.0, green: 0.72, blue: 0.0, alpha: 0.95))
-            ctx.setLineWidth(max(2.0, 2.2 * scaleX))
-            ctx.addPath(path)
-            ctx.strokePath()
-            ctx.restoreGState()
-        }
-
-        guard let rendered = ctx.makeImage() else { return encodePNG(image) }
-        return encodePNG(rendered)
+        return CapturedContext(
+            word: phrase,
+            contextSentence: fullContext,
+            sourceApp: sourceApp,
+            screenshotPNGData: bundle?.croppedPNG,
+            screenshotParts: bundle.map { [$0.part] } ?? [],
+            cursorLocation: anchorPoint,
+            usedOCR: true,
+            screenOCRWords: allWords,
+            fullScreenImage: fullImage,
+            screenFrame: screenFrame
+        )
     }
 
-    private func captureContextScreenshot(around cursor: NSPoint, screenFrame: CGRect, primaryHeight: CGFloat, highlightWord: String) -> Data? {
+    /// Reading order for words from one OCR pass: lines are numbered top-to-bottom, then left-to-right within a line.
+    static func readingOrder(_ boxes: [RecognizedWordBox]) -> [RecognizedWordBox] {
+        boxes.sorted { a, b in
+            a.lineID != b.lineID ? a.lineID < b.lineID : a.rangeInLine.location < b.rangeInLine.location
+        }
+    }
+
+    /// Splits picked words (in reading order) into runs of words that are next to each other on the same line.
+    static func runs(of ordered: [RecognizedWordBox], in allWords: [RecognizedWordBox]) -> [[RecognizedWordBox]] {
+        var position: [UUID: Int] = [:]
+        for (index, box) in readingOrder(allWords).enumerated() {
+            position[box.id] = index
+        }
+        func isNext(_ box: RecognizedWordBox, after previous: RecognizedWordBox) -> Bool {
+            guard box.lineID == previous.lineID else { return false }
+            guard let a = position[previous.id], let b = position[box.id] else { return true }
+            return b == a + 1
+        }
+
+        var runs: [[RecognizedWordBox]] = []
+        for box in ordered {
+            if let last = runs.last?.last, isNext(box, after: last) {
+                runs[runs.count - 1].append(box)
+            } else {
+                runs.append([box])
+            }
+        }
+        return runs
+    }
+
+    static func phraseText(for ordered: [RecognizedWordBox], in allWords: [RecognizedWordBox]) -> String {
+        phraseText(runs: runs(of: ordered, in: allWords))
+    }
+
+    /// Punctuation that belongs to the word right before / after it, kept with a run of picked words.
+    private static let closingPunctuation = CharacterSet(charactersIn: ",.;:!?…)]}\"'”’»」』）。，！？")
+    private static let openingPunctuation = CharacterSet(charactersIn: "([{\"'“‘«「『（¿¡")
+    private static let danglingPunctuation = CharacterSet(charactersIn: ",;:，").union(.whitespacesAndNewlines)
+
+    /// The text to look up for a picked phrase. A trailing comma/semicolon/colon reads as a cut-off clause, so it is
+    /// dropped here — not in `phraseText`, where it still matters when clips from several frames are joined.
+    static func lookupText(_ phrase: String) -> String {
+        phrase.trimmingCharacters(in: danglingPunctuation)
+    }
+
+    /// Rebuilds the picked text from the OCR line strings. Each run of adjacent words is copied from its line with the
+    /// punctuation inside and around it ("Well, it's fine." rather than "Well it's fine"), and runs — other lines,
+    /// separate strokes — are joined in reading order, so a sentence brushed in pieces keeps its commas. Words
+    /// hyphen-stitched across a line break are written once, as their stitched form, even when only one half was picked.
+    static func phraseText(runs: [[RecognizedWordBox]]) -> String {
+        if runs.count == 1, runs[0].count == 1 { return runs[0][0].word }
+
+        func character(_ line: NSString, at index: Int) -> CharacterSet? {
+            guard index >= 0, index < line.length else { return nil }
+            return CharacterSet(charactersIn: line.substring(with: NSRange(location: index, length: 1)))
+        }
+
+        var segments: [String] = []
+        var stitchedWordWritten: String?
+        for group in runs {
+            guard let first = group.first, let last = group.last else { continue }
+            let line = first.sentence as NSString
+            var start = first.rangeInLine.location
+            var end = NSMaxRange(last.rangeInLine)
+            var head = ""
+            var tail = ""
+
+            if first.secondaryRect != nil {
+                start = NSMaxRange(first.rangeInLine)
+                if stitchedWordWritten != first.word { head = first.word }
+            } else {
+                while let c = character(line, at: start - 1), c.isSubset(of: openingPunctuation) { start -= 1 }
+            }
+            if last.secondaryRect != nil, last.id != first.id {
+                end = last.rangeInLine.location
+                tail = last.word
+            } else if last.secondaryRect == nil {
+                while let c = character(line, at: end), c.isSubset(of: closingPunctuation) { end += 1 }
+            }
+            stitchedWordWritten = last.secondaryRect != nil ? last.word : nil
+
+            var middle = ""
+            end = min(end, line.length)
+            if start < end {
+                middle = line.substring(with: NSRange(location: start, length: end - start))
+            }
+            let segment = [head, middle, tail]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if !segment.isEmpty { segments.append(segment) }
+        }
+        return segments
+            .joined(separator: " ")
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func captureContextScreenshot(around cursor: NSPoint, on snap: ScreenSnapshot) async -> Data? {
+        let screenFrame = snap.screenFrame
         let cropW = min(960, screenFrame.width)
         let cropH = min(480, screenFrame.height)
         let rect = CGRect(
@@ -481,13 +838,103 @@ final class TextCaptureService {
             width: cropW,
             height: cropH
         )
-        guard let img = captureRegionImage(cocoaRect: rect, primaryHeight: primaryHeight) else { return nil }
+        guard let img = await captureRegionImage(cocoaRect: rect, on: snap) else { return nil }
         return encodePNG(img)
     }
 
-    // MARK: - Thread-Safe Screen Capture via /usr/sbin/screencapture + ImageIO
+    // MARK: - Screen Capture
 
-    private func captureRegionImage(cocoaRect: CGRect, primaryHeight: CGFloat) -> CGImage? {
+    /// Captures `cocoaRect` (AppKit screen coordinates) at full Retina resolution.
+    /// macOS 14+: ScreenCaptureKit, straight from memory. Otherwise, or if that fails: the `screencapture` tool,
+    /// which costs a process launch plus a JPEG round trip (~120–170 ms) and blurs small text.
+    private func captureRegionImage(cocoaRect: CGRect, on snap: ScreenSnapshot) async -> CGImage? {
+        if #available(macOS 14.0, *), let displayID = snap.displayID,
+           let image = await captureWithScreenCaptureKit(
+               cocoaRect: cocoaRect,
+               screenFrame: snap.screenFrame,
+               displayID: displayID,
+               scale: snap.backingScale
+           ) {
+            return image
+        }
+        return captureWithScreencaptureTool(cocoaRect: cocoaRect, primaryHeight: snap.primaryScreenHeight)
+    }
+
+    @available(macOS 14.0, *)
+    private func captureWithScreenCaptureKit(
+        cocoaRect: CGRect,
+        screenFrame: CGRect,
+        displayID: CGDirectDisplayID,
+        scale: CGFloat
+    ) async -> CGImage? {
+        guard let (display, ownApp) = await shareableDisplay(for: displayID) else { return nil }
+
+        let config = SCStreamConfiguration()
+        // sourceRect is in the display's own points, measured from its top-left corner
+        config.sourceRect = CGRect(
+            x: cocoaRect.minX - screenFrame.minX,
+            y: screenFrame.maxY - cocoaRect.maxY,
+            width: cocoaRect.width,
+            height: cocoaRect.height
+        )
+        config.width = max(16, Int((cocoaRect.width * scale).rounded()))
+        config.height = max(16, Int((cocoaRect.height * scale).rounded()))
+        config.showsCursor = false
+
+        // Leave Muninn's own windows (a popup that is just closing, the overlay) out of the picture
+        let filter = ownApp.map { SCContentFilter(display: display, excludingApplications: [$0], exceptingWindows: []) }
+            ?? SCContentFilter(display: display, excludingWindows: [])
+
+        do {
+            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        } catch {
+            // The cached display may be stale (sleep, resolution change); look it up again next time.
+            clearDisplayCache()
+            NSLog("Muninn: ScreenCaptureKit capture failed: %@", error.localizedDescription)
+            return nil
+        }
+    }
+
+    /// Looking up shareable content takes tens of milliseconds, so it is cached until the screen setup changes.
+    /// Also returns Muninn's own entry so its windows can be excluded from captures. That entry is looked up among all
+    /// apps, not just those with windows on screen: Muninn often has nothing showing when this runs, and missing it
+    /// once meant its look-up mode overlay could end up in later screenshots. A result without it is not cached.
+    private func shareableDisplay(for displayID: CGDirectDisplayID) async -> (SCDisplay, SCRunningApplication?)? {
+        if let cached = cachedDisplay(for: displayID) {
+            return cached
+        }
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
+            return nil
+        }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let ownApp = content.applications.first { $0.processID == ownPID }
+        if ownApp != nil {
+            cacheDisplays(content.displays, ownApp: ownApp)
+        } else {
+            NSLog("Muninn: own app not listed by ScreenCaptureKit; its windows can't be excluded from this capture")
+        }
+        return content.displays.first { $0.displayID == displayID }.map { ($0, ownApp) }
+    }
+
+    private func cachedDisplay(for displayID: CGDirectDisplayID) -> (SCDisplay, SCRunningApplication?)? {
+        displayCacheLock.withLock { cachedDisplays[displayID].map { ($0, cachedOwnApp) } }
+    }
+
+    private func cacheDisplays(_ displays: [SCDisplay], ownApp: SCRunningApplication?) {
+        displayCacheLock.withLock {
+            for display in displays { cachedDisplays[display.displayID] = display }
+            cachedOwnApp = ownApp
+        }
+    }
+
+    private func clearDisplayCache() {
+        displayCacheLock.withLock {
+            cachedDisplays.removeAll()
+            cachedOwnApp = nil
+        }
+    }
+
+    private func captureWithScreencaptureTool(cocoaRect: CGRect, primaryHeight: CGFloat) -> CGImage? {
         let cgX = Int(cocoaRect.minX.rounded())
         let cgY = Int((primaryHeight - cocoaRect.maxY).rounded())
         let cgW = max(16, Int(cocoaRect.width.rounded()))
@@ -555,20 +1002,34 @@ final class TextCaptureService {
 
     // MARK: - Vision OCR
 
-    private func recognizeWords(in cgImage: CGImage, regionFrame: CGRect, fastMode: Bool) async -> [RecognizedWordBox] {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let request = VNRecognizeTextRequest()
-                request.recognitionLevel = fastMode ? .fast : .accurate
-                request.usesLanguageCorrection = !fastMode
-                request.minimumTextHeight = fastMode ? 0.008 : 0.012
-
-                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+    private func recognizeWords(
+        in cgImage: CGImage,
+        regionFrame: CGRect,
+        fastMode: Bool,
+        minimumTextHeight: Float? = nil
+    ) async -> [RecognizedWordBox] {
+        let accurateRevision = fastMode ? nil : currentAccurateRevision
+        let textHeight = minimumTextHeight ?? (fastMode ? 0.008 : 0.012)
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                var request = Self.makeTextRequest(accurateRevision: accurateRevision, minimumTextHeight: textHeight)
                 do {
-                    try handler.perform([request])
+                    try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
                 } catch {
-                    continuation.resume(returning: [])
-                    return
+                    // An accurate model can fail outright ("E5RT ... Code: 13"). Reading the text with fast OCR beats
+                    // treating the screen as empty, which sent ⌘D to the full-screen picker.
+                    guard let accurateRevision else {
+                        continuation.resume(returning: [])
+                        return
+                    }
+                    accurateOCRFailed(revision: accurateRevision, error)
+                    request = Self.makeTextRequest(accurateRevision: nil, minimumTextHeight: textHeight)
+                    do {
+                        try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
+                    } catch {
+                        continuation.resume(returning: [])
+                        return
+                    }
                 }
 
                 guard let observations = request.results, !observations.isEmpty else {
@@ -579,6 +1040,7 @@ final class TextCaptureService {
                     struct LineToken {
                         var word: String
                         let rawToken: String
+                        let range: NSRange
                         let rect: CGRect
                         var secondaryRect: CGRect?
                     }
@@ -614,7 +1076,7 @@ final class TextCaptureService {
                             searchStart = range.upperBound
 
                             let cleaned = Self.normalizeOCRToken(rawToken)
-                            guard cleaned.count >= 2 else { continue }
+                            guard Self.isUsableOCRWord(cleaned) else { continue }
 
                             if let box = try? candidate.boundingBox(for: range)?.boundingBox {
                                 let rect = CGRect(
@@ -623,12 +1085,18 @@ final class TextCaptureService {
                                     width: box.width * regionFrame.width,
                                     height: box.height * regionFrame.height
                                 )
-                                lineTokens.append(LineToken(word: cleaned, rawToken: rawToken, rect: rect, secondaryRect: nil))
+                                lineTokens.append(LineToken(
+                                    word: cleaned,
+                                    rawToken: rawToken,
+                                    range: NSRange(range, in: text),
+                                    rect: rect,
+                                    secondaryRect: nil
+                                ))
                             }
                         }
 
                         if !lineTokens.isEmpty {
-                            lines.append(OCRLine(fullLine: fullLine, lineRect: lineRect, tokens: lineTokens))
+                            lines.append(OCRLine(fullLine: text, lineRect: lineRect, tokens: lineTokens))
                         }
                     }
 
@@ -695,15 +1163,17 @@ final class TextCaptureService {
                     }
 
                     var results: [RecognizedWordBox] = []
-                    for line in lines {
+                    for (lineID, line) in lines.enumerated() {
                         for tok in line.tokens {
                             let finalWord = tok.word.trimmingCharacters(in: trailingHyphens)
-                            guard finalWord.count >= 2 else { continue }
+                            guard Self.isUsableOCRWord(finalWord) else { continue }
                             results.append(RecognizedWordBox(
                                 word: finalWord,
                                 sentence: line.fullLine,
                                 screenRect: tok.rect,
-                                secondaryRect: tok.secondaryRect
+                                secondaryRect: tok.secondaryRect,
+                                lineID: lineID,
+                                rangeInLine: tok.range
                             ))
                         }
                     }
@@ -744,6 +1214,14 @@ final class TextCaptureService {
             return ""
         }
         return cleaned
+    }
+
+    /// Single letters are kept only when they are real words ("a", "I") so brushed sentences don't lose them;
+    /// anything else needs two characters to filter out OCR noise.
+    private static func isUsableOCRWord(_ word: String) -> Bool {
+        if word.count >= 2 { return true }
+        guard let ch = word.first, word.count == 1 else { return false }
+        return ch == "a" || ch == "A" || ch == "I"
     }
 
     private static func resolveHyphenatedWord(firstPart: String, secondPart: String) -> String {
@@ -908,10 +1386,11 @@ final class TextCaptureService {
         let cleaned = trimmed
             .trimmingCharacters(in: punctuation.union(.whitespacesAndNewlines))
             .trimmingCharacters(in: CharacterSet(charactersIn: "-\u{2010}\u{2011}\u{00AD}"))
-        let words = cleaned.split(separator: " ")
-        if words.count > 4 {
-            return String(words.first ?? "")
+        // Support single words, idioms/phrases ("bite the bullet"), and whole sentences (up to 240 chars)
+        let collapsed = cleaned.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        if collapsed.count > 240 {
+            return String(collapsed.prefix(240)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return cleaned
+        return collapsed
     }
 }
