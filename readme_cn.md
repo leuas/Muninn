@@ -19,7 +19,7 @@ Muninn 是一款轻量级原生 macOS 状态栏查词、本地 OCR 划词与 Ank
 无法精确指到单词时，直接用画笔在屏幕上涂抹任意文字——短语或整句话——Muninn 通过本地 OCR 识别后给出语境释义，并自动收藏到生词本：
 
 <p align="center">
-  <img src="docs/demo-brush-phrase.gif" alt="涂抹短语 in a bind 获取语境释义并自动收藏" />
+  <img src="docs/demo-brush-phrase.gif" alt="涂抹短语 topped her wish with a cherry 获取语境释义并自动收藏" />
 </p>
 
 连续涂抹多段文字，在托盘中确认后合并保存为一张卡片：

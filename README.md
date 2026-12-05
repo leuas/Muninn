@@ -19,7 +19,7 @@ Press `⌘D` on any word, anywhere on screen — definitions appear cleanly, and
 Can't point at a single word? Brush over any text on screen — a phrase or a whole sentence — and Muninn reads it with on-device OCR, explains its meaning in context, and saves it to your collection:
 
 <p align="center">
-  <img src="docs/demo-brush-phrase.gif" alt="Brushing over the phrase in a bind to get its in-context meaning, saved to the collection automatically" />
+  <img src="docs/demo-brush-phrase.gif" alt="Brushing over the phrase topped her wish with a cherry to get its in-context meaning, saved to the collection automatically" />
 </p>
 
 Brush several passages in a row, review them in the tray, then save them together as one card:
