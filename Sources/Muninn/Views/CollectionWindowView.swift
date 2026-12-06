@@ -17,9 +17,12 @@ final class CollectionViewModel: ObservableObject {
 
     @Published var searchText: String = ""
     @Published var filter: WordFilter = .all
-    @Published var selectedWordID: UUID? {
+    /// The editor shows only when exactly one word is selected.
+    @Published var selectedWordIDs: Set<UUID> = [] {
         didSet {
-            if let id = selectedWordID, let word = WordStore.shared.words.first(where: { $0.id == id }) {
+            if selectedWordIDs.count == 1,
+               let id = selectedWordIDs.first,
+               let word = WordStore.shared.words.first(where: { $0.id == id }) {
                 editorDraft = word
             } else {
                 editorDraft = nil
@@ -66,6 +69,11 @@ final class CollectionViewModel: ObservableObject {
         }
     }
 
+    func deleteWords(ids: Set<UUID>) {
+        selectedWordIDs.subtract(ids)
+        WordStore.shared.delete(ids: ids)
+    }
+
     func saveDraft(_ updated: SavedWord) {
         WordStore.shared.update(updated)
     }
@@ -82,6 +90,9 @@ struct CollectionWindowView: View {
     @ObservedObject var vm = CollectionViewModel.shared
 
     var onOpenSettings: () -> Void
+
+    /// Words awaiting confirmation to be deleted; only used for multi-word deletes.
+    @State private var pendingDeleteIDs: Set<UUID> = []
 
     private var filteredWords: [SavedWord] {
         let query = vm.searchText
@@ -116,6 +127,9 @@ struct CollectionWindowView: View {
     var body: some View {
         // Filtered once per render; the editor re-renders this view on every keystroke.
         let groups = groupedWords
+        // Selected words hidden by the search/filter are left out so they can't be deleted unseen.
+        let visibleIDs = Set(groups.flatMap { $0.1.map(\.id) })
+        let selectedVisibleIDs = vm.selectedWordIDs.intersection(visibleIDs)
         NavigationSplitView {
             VStack(spacing: 0) {
                 VStack(spacing: 8) {
@@ -155,7 +169,7 @@ struct CollectionWindowView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    List(selection: $vm.selectedWordID) {
+                    List(selection: $vm.selectedWordIDs) {
                         ForEach(groups, id: \.0) { groupTitle, items in
                             Section(groupTitle) {
                                 ForEach(items) { item in
@@ -187,17 +201,24 @@ struct CollectionWindowView: View {
                                         }
                                     }
                                     .tag(item.id)
-                                    .contextMenu {
-                                        Button("Speak") { SpeechService.shared.speak(item.word) }
-                                        Divider()
-                                        Button("Delete", role: .destructive) {
-                                            if vm.selectedWordID == item.id { vm.selectedWordID = nil }
-                                            store.delete(item)
-                                        }
-                                    }
                                 }
                             }
                         }
+                    }
+                    // Right-clicking a selected row targets the whole selection; otherwise just that row.
+                    .contextMenu(forSelectionType: UUID.self) { ids in
+                        if ids.count == 1, let id = ids.first, let word = store.words.first(where: { $0.id == id }) {
+                            Button("Speak") { SpeechService.shared.speak(word.word) }
+                            Divider()
+                        }
+                        if !ids.isEmpty {
+                            Button(ids.count > 1 ? "Delete \(ids.count) Words" : "Delete", role: .destructive) {
+                                requestDelete(ids)
+                            }
+                        }
+                    }
+                    .onDeleteCommand {
+                        requestDelete(selectedVisibleIDs)
                     }
                 }
             }
@@ -206,13 +227,23 @@ struct CollectionWindowView: View {
             if vm.editorDraft != nil {
                 WordEditorDetailView(
                     vm: vm,
-                    onDelete: {
-                        if let id = vm.selectedWordID, let word = store.words.first(where: { $0.id == id }) {
-                            vm.selectedWordID = nil
-                            store.delete(word)
-                        }
-                    }
+                    onDelete: { vm.deleteWords(ids: vm.selectedWordIDs) }
                 )
+            } else if selectedVisibleIDs.count > 1 {
+                VStack(spacing: 12) {
+                    Image(systemName: "checklist")
+                        .font(.system(size: 40))
+                        .foregroundColor(.secondary)
+                    Text("\(selectedVisibleIDs.count) words selected")
+                        .font(.title3)
+                        .foregroundColor(.secondary)
+                    Button(role: .destructive) {
+                        requestDelete(selectedVisibleIDs)
+                    } label: {
+                        Label("Delete \(selectedVisibleIDs.count) Words", systemImage: "trash")
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "rectangle.stack.badge.plus")
@@ -290,7 +321,32 @@ struct CollectionWindowView: View {
                 }
             )
         }
+        .confirmationDialog(
+            "Delete \(pendingDeleteIDs.count) words?",
+            isPresented: Binding(
+                get: { !pendingDeleteIDs.isEmpty },
+                set: { if !$0 { pendingDeleteIDs = [] } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Delete \(pendingDeleteIDs.count) Words", role: .destructive) {
+                vm.deleteWords(ids: pendingDeleteIDs)
+                pendingDeleteIDs = []
+            }
+            Button("Cancel", role: .cancel) { pendingDeleteIDs = [] }
+        } message: {
+            Text("This also removes their screenshots and can't be undone.")
+        }
         .frame(minWidth: 820, minHeight: 580)
+    }
+
+    /// A single word is deleted right away, as before; several ask for confirmation first.
+    private func requestDelete(_ ids: Set<UUID>) {
+        if ids.count > 1 {
+            pendingDeleteIDs = ids
+        } else if !ids.isEmpty {
+            vm.deleteWords(ids: ids)
+        }
     }
 
     private func addManualWord() {
@@ -302,7 +358,7 @@ struct CollectionWindowView: View {
         Task { @MainActor in
             let lookup = await DictionaryService.shared.lookup(word: query)
             let saved = store.add(from: lookup)
-            vm.selectedWordID = saved.id
+            vm.selectedWordIDs = [saved.id]
         }
     }
 }
