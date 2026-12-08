@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreImage
 import Foundation
 import ImageIO
 import ScreenCaptureKit
@@ -82,6 +83,8 @@ final class TextCaptureService: @unchecked Sendable {
     private let displayCacheLock = NSLock()
     private var cachedDisplays: [CGDirectDisplayID: SCDisplay] = [:]
     private var cachedOwnApp: SCRunningApplication?
+    /// CIContext is thread-safe; reuse it for the light-on-dark fast-OCR recovery pass.
+    private let imageContext = CIContext(options: [.cacheIntermediates: false])
 
     // MARK: - Which accurate OCR to use
     //
@@ -1002,6 +1005,138 @@ final class TextCaptureService: @unchecked Sendable {
 
     // MARK: - Vision OCR
 
+    struct LineToken {
+        var word: String
+        let rawToken: String
+        let range: NSRange
+        let rect: CGRect
+        var secondaryRect: CGRect?
+    }
+
+    struct OCRLine {
+        let fullLine: String
+        let lineRect: CGRect
+        var tokens: [LineToken]
+    }
+
+    /// Keep a line's text and token ranges from the same pass. Replacing only missing word boxes would leave
+    /// the context truncated and make phraseText copy ranges from the wrong sentence.
+    static func mergingOCRLines(_ original: [OCRLine], recovering recovered: [OCRLine]) -> [OCRLine] {
+        var lines = original
+        for candidate in recovered {
+            let overlapping = lines.indices.filter { index in
+                let rect = lines[index].lineRect
+                let intersection = rect.intersection(candidate.lineRect)
+                return !intersection.isNull
+                    && intersection.height >= min(rect.height, candidate.lineRect.height) * 0.5
+                    && intersection.width > 0
+            }
+            guard !overlapping.isEmpty else {
+                // Vision can split a row differently between passes. Join nearby, disjoint fragments into one
+                // coherent sentence, rather than letting tiny baseline differences reverse their reading order.
+                let adjoining = lines.indices.filter { index in
+                    let rect = lines[index].lineRect
+                    let gap = max(rect.minX - candidate.lineRect.maxX, candidate.lineRect.minX - rect.maxX)
+                    return abs(rect.midY - candidate.lineRect.midY) <= min(rect.height, candidate.lineRect.height) * 0.4
+                        && gap >= 0 && gap <= max(rect.height, candidate.lineRect.height) * 1.5
+                }
+                let fragments = (adjoining.map { lines[$0] } + [candidate]).sorted { $0.lineRect.minX < $1.lineRect.minX }
+                for index in adjoining.reversed() { lines.remove(at: index) }
+                lines.append(joiningOCRLineFragments(fragments))
+                continue
+            }
+
+            // Prefer the original on ties or disagreements. A replacement must cover every overlapping line,
+            // retain its words in order at the same positions, and actually recover additional words.
+            let ordered = overlapping.sorted { lines[$0].lineRect.minX < lines[$1].lineRect.minX }
+            let existingTokens = ordered.flatMap { lines[$0].tokens }
+            var unmatchedTokens = existingTokens[...]
+            for token in candidate.tokens {
+                guard let original = unmatchedTokens.first, original.word.lowercased() == token.word.lowercased() else { continue }
+                let intersection = original.rect.intersection(token.rect)
+                let smallerArea = min(original.rect.width * original.rect.height, token.rect.width * token.rect.height)
+                if !intersection.isNull, smallerArea > 0, intersection.width * intersection.height >= smallerArea * 0.3 {
+                    unmatchedTokens = unmatchedTokens.dropFirst()
+                }
+            }
+            let firstRect = lines[ordered[0]].lineRect
+            guard !existingTokens.isEmpty, candidate.tokens.count > existingTokens.count,
+                  ordered.allSatisfy({ index in
+                      let rect = lines[index].lineRect
+                      let verticalOverlap = min(rect.maxY, firstRect.maxY) - max(rect.minY, firstRect.minY)
+                      return verticalOverlap >= min(rect.height, firstRect.height) * 0.5
+                  }),
+                  ordered.allSatisfy({ index in
+                      let rect = lines[index].lineRect
+                      let intersection = rect.intersection(candidate.lineRect)
+                      return intersection.width * intersection.height >= rect.width * rect.height * 0.8
+                  }), unmatchedTokens.isEmpty else { continue }
+
+            for index in overlapping.reversed() { lines.remove(at: index) }
+            lines.append(candidate)
+        }
+        return lines
+    }
+
+    private static func joiningOCRLineFragments(_ fragments: [OCRLine]) -> OCRLine {
+        var text = ""
+        var tokens: [LineToken] = []
+        var rect = CGRect.null
+        for fragment in fragments {
+            if !text.isEmpty { text += " " }
+            let offset = (text as NSString).length
+            tokens += fragment.tokens.map { token in
+                LineToken(
+                    word: token.word, rawToken: token.rawToken,
+                    range: NSRange(location: offset + token.range.location, length: token.range.length),
+                    rect: token.rect, secondaryRect: token.secondaryRect
+                )
+            }
+            text += fragment.fullLine
+            rect = rect.union(fragment.lineRect)
+        }
+        return OCRLine(fullLine: text, lineRect: rect, tokens: tokens)
+    }
+
+    private static func ocrLines(from observations: [VNRecognizedTextObservation], regionFrame: CGRect) -> [OCRLine] {
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "()[]{}<>.,;:!?\"`/\\|=+*&^%$#@~"))
+        var lines: [OCRLine] = []
+        for observation in observations {
+            guard let candidate = observation.topCandidates(1).first else { continue }
+            let text = candidate.string
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+
+            func screenRect(_ box: CGRect) -> CGRect {
+                CGRect(
+                    x: regionFrame.minX + box.minX * regionFrame.width,
+                    y: regionFrame.minY + box.minY * regionFrame.height,
+                    width: box.width * regionFrame.width,
+                    height: box.height * regionFrame.height
+                )
+            }
+            var searchStart = text.startIndex
+            var tokens: [LineToken] = []
+            for rawToken in text.components(separatedBy: separators).filter({ !$0.isEmpty }) {
+                guard let range = text.range(of: rawToken, range: searchStart..<text.endIndex) else { continue }
+                searchStart = range.upperBound
+                let cleaned = normalizeOCRToken(rawToken)
+                guard isUsableOCRWord(cleaned),
+                      let box = try? candidate.boundingBox(for: range)?.boundingBox else { continue }
+                tokens.append(LineToken(
+                    word: cleaned,
+                    rawToken: rawToken,
+                    range: NSRange(range, in: text),
+                    rect: screenRect(box),
+                    secondaryRect: nil
+                ))
+            }
+            if !tokens.isEmpty {
+                lines.append(OCRLine(fullLine: text, lineRect: screenRect(observation.boundingBox), tokens: tokens))
+            }
+        }
+        return lines
+    }
+
     private func recognizeWords(
         in cgImage: CGImage,
         regionFrame: CGRect,
@@ -1032,73 +1167,22 @@ final class TextCaptureService: @unchecked Sendable {
                     }
                 }
 
-                guard let observations = request.results, !observations.isEmpty else {
-                    continuation.resume(returning: [])
-                    return
+                var lines = Self.ocrLines(from: request.results ?? [], regionFrame: regionFrame)
+                if request.recognitionLevel == .fast {
+                    // Fast Vision can stop halfway through white outlined subtitles on a light background.
+                    // Inversion recovers those glyphs without thresholding away thin strokes. Do this for every
+                    // fast path, including fallback after an accurate-model failure, and even if it read nothing.
+                    let input = CIImage(cgImage: cgImage)
+                    if let inverted = imageContext.createCGImage(input.applyingFilter("CIColorInvert"), from: input.extent) {
+                        let recovery = Self.makeTextRequest(accurateRevision: nil, minimumTextHeight: textHeight)
+                        do {
+                            try VNImageRequestHandler(cgImage: inverted, options: [:]).perform([recovery])
+                            lines = Self.mergingOCRLines(lines, recovering: Self.ocrLines(from: recovery.results ?? [], regionFrame: regionFrame))
+                        } catch {
+                            // Recovery is best effort; never discard text the original pass could read.
+                        }
+                    }
                 }
-
-                    struct LineToken {
-                        var word: String
-                        let rawToken: String
-                        let range: NSRange
-                        let rect: CGRect
-                        var secondaryRect: CGRect?
-                    }
-                    struct OCRLine {
-                        let fullLine: String
-                        let lineRect: CGRect
-                        var tokens: [LineToken]
-                    }
-
-                    let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "()[]{}<>.,;:!?\"`/\\|=+*&^%$#@~"))
-                    var lines: [OCRLine] = []
-
-                    for obs in observations {
-                        guard let candidate = obs.topCandidates(1).first else { continue }
-                        let fullLine = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !fullLine.isEmpty else { continue }
-
-                        let lineBox = obs.boundingBox
-                        let lineRect = CGRect(
-                            x: regionFrame.minX + lineBox.minX * regionFrame.width,
-                            y: regionFrame.minY + lineBox.minY * regionFrame.height,
-                            width: lineBox.width * regionFrame.width,
-                            height: lineBox.height * regionFrame.height
-                        )
-
-                        let text = candidate.string
-                        var searchStart = text.startIndex
-                        let rawTokens = text.components(separatedBy: separators).filter { !$0.isEmpty }
-                        var lineTokens: [LineToken] = []
-
-                        for rawToken in rawTokens {
-                            guard let range = text.range(of: rawToken, range: searchStart..<text.endIndex) else { continue }
-                            searchStart = range.upperBound
-
-                            let cleaned = Self.normalizeOCRToken(rawToken)
-                            guard Self.isUsableOCRWord(cleaned) else { continue }
-
-                            if let box = try? candidate.boundingBox(for: range)?.boundingBox {
-                                let rect = CGRect(
-                                    x: regionFrame.minX + box.minX * regionFrame.width,
-                                    y: regionFrame.minY + box.minY * regionFrame.height,
-                                    width: box.width * regionFrame.width,
-                                    height: box.height * regionFrame.height
-                                )
-                                lineTokens.append(LineToken(
-                                    word: cleaned,
-                                    rawToken: rawToken,
-                                    range: NSRange(range, in: text),
-                                    rect: rect,
-                                    secondaryRect: nil
-                                ))
-                            }
-                        }
-
-                        if !lineTokens.isEmpty {
-                            lines.append(OCRLine(fullLine: text, lineRect: lineRect, tokens: lineTokens))
-                        }
-                    }
 
                     // Sort lines top-to-bottom (AppKit Y increases upward) so line-break hyphens can be stitched
                     lines.sort { $0.lineRect.midY > $1.lineRect.midY }

@@ -18,6 +18,7 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Carbon"),
+                .linkedFramework("CoreImage"),
                 .linkedFramework("Vision"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("NaturalLanguage"),
@@ -25,6 +26,7 @@ let package = Package(
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Security")
             ]
-        )
+        ),
+        .testTarget(name: "MuninnTests", dependencies: ["Muninn"])
     ]
 )

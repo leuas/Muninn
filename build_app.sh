@@ -49,6 +49,7 @@ for ARCH in ${ARCHS}; do
         -framework AppKit \
         -framework SwiftUI \
         -framework Carbon \
+        -framework CoreImage \
         -framework Vision \
         -framework AVFoundation \
         -framework NaturalLanguage \
