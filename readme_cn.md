@@ -60,7 +60,7 @@ Muninn 是一款轻量级原生 macOS 状态栏查词、本地 OCR 划词与 Ank
 
 ### 方式一：直接下载预编译版本（推荐）
 
-1. 前往 [Releases](https://www.google.com/search?q=https://github.com/leuas/Muninn/releases) 下载最新的 `Muninn-*.zip`。
+1. 前往 [GitHub 最新发布页](https://github.com/leuas/Muninn/releases/latest) 下载 `Muninn.zip`。
 2. 解压后将 **Muninn.app** 拖入 `/Applications/`（应用程序）文件夹。
 3. 由于应用采用本地自签名（未购买 Apple 开发者公证），首次运行前在终端执行一次解除隔离命令即可打开：
 
@@ -106,6 +106,8 @@ cp -R build/Muninn.app /Applications/
 | **顶部状态栏图标** | 快速手动查词、触发**全屏扫描（OCR）**、打开**生词本与导出**或进入**设置**。 |
 
 在 **Settings** 中可自由切换取词模式：**Auto（划词优先 → 光标 OCR 回退）**、**仅划词** 或 **仅 OCR**。
+
+在 **Settings → About Muninn** 中可查看当前版本号、构建号和作者，也可以直接打开 GitHub 仓库。
 
 ## AI 语境翻译配置（可选）
 

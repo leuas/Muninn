@@ -33,6 +33,8 @@ final class CollectionViewModel: ObservableObject {
     @Published var showExportSheet: Bool = false
     @Published var showAddManualSheet: Bool = false
     @Published var showScreenshotEditor: Bool = false
+    /// Only multi-word deletes need confirmation.
+    @Published var pendingDeleteIDs: Set<UUID> = []
     @Published var manualWordText: String = ""
     @Published var screenshotNotice: String?
 
@@ -90,9 +92,6 @@ struct CollectionWindowView: View {
     @ObservedObject var vm = CollectionViewModel.shared
 
     var onOpenSettings: () -> Void
-
-    /// Words awaiting confirmation to be deleted; only used for multi-word deletes.
-    @State private var pendingDeleteIDs: Set<UUID> = []
 
     private var filteredWords: [SavedWord] {
         let query = vm.searchText
@@ -206,7 +205,8 @@ struct CollectionWindowView: View {
                         }
                     }
                     // Right-clicking a selected row targets the whole selection; otherwise just that row.
-                    .contextMenu(forSelectionType: UUID.self) { ids in
+                    .contextMenu(forSelectionType: UUID.self) { selection in
+                        let ids = selection.intersection(visibleIDs)
                         if ids.count == 1, let id = ids.first, let word = store.words.first(where: { $0.id == id }) {
                             Button("Speak") { SpeechService.shared.speak(word.word) }
                             Divider()
@@ -322,19 +322,19 @@ struct CollectionWindowView: View {
             )
         }
         .confirmationDialog(
-            "Delete \(pendingDeleteIDs.count) words?",
+            "Delete \(vm.pendingDeleteIDs.count) words?",
             isPresented: Binding(
-                get: { !pendingDeleteIDs.isEmpty },
-                set: { if !$0 { pendingDeleteIDs = [] } }
+                get: { !vm.pendingDeleteIDs.isEmpty },
+                set: { if !$0 { vm.pendingDeleteIDs = [] } }
             ),
-            titleVisibility: .visible
-        ) {
-            Button("Delete \(pendingDeleteIDs.count) Words", role: .destructive) {
-                vm.deleteWords(ids: pendingDeleteIDs)
-                pendingDeleteIDs = []
+            titleVisibility: .visible,
+            presenting: vm.pendingDeleteIDs
+        ) { ids in
+            Button("Delete \(ids.count) Words", role: .destructive) {
+                vm.deleteWords(ids: ids)
             }
-            Button("Cancel", role: .cancel) { pendingDeleteIDs = [] }
-        } message: {
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
             Text("This also removes their screenshots and can't be undone.")
         }
         .frame(minWidth: 820, minHeight: 580)
@@ -343,7 +343,7 @@ struct CollectionWindowView: View {
     /// A single word is deleted right away, as before; several ask for confirmation first.
     private func requestDelete(_ ids: Set<UUID>) {
         if ids.count > 1 {
-            pendingDeleteIDs = ids
+            vm.pendingDeleteIDs = ids
         } else if !ids.isEmpty {
             vm.deleteWords(ids: ids)
         }

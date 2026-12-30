@@ -6,7 +6,7 @@ BUNDLE_ID="com.muninn.app"
 BUILD_DIR="build"
 APP_BUNDLE="${BUILD_DIR}/${APP_NAME}.app"
 BIN_PATH="${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 # Build a universal binary (Apple Silicon + Intel) by default.
 # Override with e.g. ARCHS="arm64" ./build_app.sh for a faster single-arch build.
@@ -88,7 +88,7 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -106,7 +106,8 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 EOF
 
 echo "🔏 Ad-hoc signing ${APP_BUNDLE}..."
-codesign --force --deep --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
+codesign --force --deep --sign - "${APP_BUNDLE}"
+codesign --verify --deep --strict "${APP_BUNDLE}"
 touch "${APP_BUNDLE}"
 
 echo ""

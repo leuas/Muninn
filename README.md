@@ -60,7 +60,7 @@ Quick lookup, full-screen clickable OCR, the collection, and settings are one cl
 
 ### Option 1: Download Pre-built App (Recommended)
 
-1. Download the latest `Muninn-*.zip` from [Releases](https://www.google.com/search?q=https://github.com/leuas/Muninn/releases).
+1. Download `Muninn.zip` from the [latest GitHub release](https://github.com/leuas/Muninn/releases/latest).
 2. Unzip and drag **Muninn.app** into `/Applications/`.
 3. Because the app is ad-hoc signed (not notarized with a paid Apple Developer account), clear the quarantine attribute once before opening:
 
@@ -106,6 +106,8 @@ Grant these in **System Settings → Privacy & Security** (or directly via **Mun
 | **Menu Bar Icon** | Quick manual lookup, trigger **Scan Full Screen**, open **Word Collection & Export**, or open **Settings**. |
 
 Capture mode can be switched in **Settings**: **Auto (Selection → Cursor OCR)**, **Selected Text Only**, or **Cursor OCR Only**.
+
+Open **Settings → About Muninn** to check the installed version and build number, see the author, or visit the GitHub repository.
 
 ## AI Context Translation (Optional)
 

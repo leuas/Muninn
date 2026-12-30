@@ -299,10 +299,31 @@ struct SettingsView: View {
                     vm.refreshPermissions()
                 }
             }
+
+            Section("About Muninn") {
+                LabeledContent("Version", value: versionLabel)
+                    .textSelection(.enabled)
+                LabeledContent("Author", value: "lysias cheng")
+                if let repository = URL(string: "https://github.com/leuas/Muninn") {
+                    LabeledContent("GitHub") {
+                        Link("leuas/Muninn", destination: repository)
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
         .frame(width: 580, height: 680)
         .onDisappear { vm.stopRecording() }
+    }
+
+    private var versionLabel: String {
+        guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
+            return "Development build"
+        }
+        guard let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else {
+            return version
+        }
+        return "\(version) (\(build))"
     }
 
     private func openSystemSettings(_ urlString: String) {
