@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 
+@MainActor
 final class LookupPopupViewModel: ObservableObject {
     @Published var queryText: String = ""
     @Published var isLoading: Bool = false
@@ -11,9 +12,12 @@ final class LookupPopupViewModel: ObservableObject {
 
     var onLayoutChange: ((Bool) -> Void)?
     private var activeTask: Task<Void, Never>?
-    private var savedItemIDForCurrentLookup: UUID?
-    /// Brushed selections are saved once the lookup (including the AI translation) finishes.
-    private var saveWhenComplete = false
+    private var current: LookupSession?
+    @Published var isCorrecting = false
+    @Published var correctedText = ""
+    @Published var correctedContext = ""
+    @Published var correctionError: String?
+    var canCorrect: Bool { current?.usedOCR == true && current?.draft.queryWord.isEmpty == false }
 
     var isExpanded: Bool {
         isLoading || result != nil
@@ -25,120 +29,95 @@ final class LookupPopupViewModel: ObservableObject {
     }
 
     func performLookup(captured: CapturedContext, saveToCollection: Bool = false) {
-        activeTask?.cancel()
-        let word = TextCaptureService.lookupText(captured.word)
-        self.savedItemIDForCurrentLookup = nil
-        self.saveWhenComplete = saveToCollection
-        self.queryText = word
-        if word.isEmpty {
-            self.statusNote = "No word detected — type a word above or click Scan Screen."
-        } else if saveToCollection {
-            self.statusNote = "Brushed text — it will be saved to your collection once translated."
-        } else {
-            self.statusNote = captured.usedOCR ? "Captured via OCR" : nil
-        }
-
-        guard !word.isEmpty else {
-            self.result = nil
-            self.isLoading = false
-            self.isEnriching = false
-            self.isSaved = false
-            onLayoutChange?(false)
-            return
-        }
-
-        if let instant = DictionaryService.shared.instantOfflineLookup(
-            word: word,
-            contextSentence: captured.contextSentence,
-            sourceApp: captured.sourceApp,
-            screenshotPNGData: captured.screenshotPNGData,
-            screenshotParts: captured.screenshotParts
-        ) {
-            self.result = instant
-            self.isLoading = false
-            self.isEnriching = SettingsStore.shared.useOnlineDictionaryAPI || SettingsStore.shared.useAIProvider
-        } else {
-            self.result = nil
-            self.isLoading = true
-            self.isEnriching = false
-        }
-
-        self.isSaved = WordStore.shared.contains(word: word)
-        onLayoutChange?(true)
-
-        activeTask = Task { @MainActor [weak self] in
-            await DictionaryService.shared.lookupProgressive(
-                word: word,
-                contextSentence: captured.contextSentence,
-                sourceApp: captured.sourceApp,
-                screenshotPNGData: captured.screenshotPNGData,
-                screenshotParts: captured.screenshotParts
-            ) { updated, stillLoadingMore in
-                guard let self, !Task.isCancelled else { return }
-                self.handleProgressiveUpdate(updated, stillLoadingMore: stillLoadingMore)
-            }
-        }
+        let session = LookupSession(word: TextCaptureService.lookupText(captured.word),
+                                    context: captured.contextSentence, source: captured.sourceApp,
+                                    usedOCR: captured.usedOCR, pictures: captured.pictures)
+        start(session, saveToCollection: saveToCollection)
     }
 
     func lookupManualWord(_ word: String) {
         let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        activeTask?.cancel()
-        self.savedItemIDForCurrentLookup = nil
-        self.saveWhenComplete = false
-        self.queryText = trimmed
-        self.statusNote = nil
+        start(LookupSession(word: trimmed))
+    }
 
-        if let instant = DictionaryService.shared.instantOfflineLookup(word: trimmed) {
-            self.result = instant
-            self.isLoading = false
-            self.isEnriching = SettingsStore.shared.useOnlineDictionaryAPI || SettingsStore.shared.useAIProvider
-        } else {
-            self.result = nil
-            self.isLoading = true
-            self.isEnriching = false
+    func beginCorrection() {
+        guard let current, canCorrect else { return }
+        correctedText = current.draft.queryWord
+        correctedContext = current.draft.contextSentence
+        correctionError = nil
+        isCorrecting = true
+    }
+
+    func applyCorrection() {
+        guard let updated = current?.corrected(word: correctedText, context: correctedContext, in: .shared) else {
+            correctionError = "Check the text. The card may have changed, been deleted or already exist."
+            return
+        }
+        activeTask?.cancel() // Supersedes an earlier spelling of the same card.
+        start(updated)
+    }
+
+    func dismiss() {
+        if current?.savedID == nil { activeTask?.cancel() }
+        current = nil // Release the frozen crop of an unsaved lookup when the panel closes.
+        isCorrecting = false
+    }
+
+    private func start(_ session: LookupSession, saveToCollection: Bool = false) {
+        // Saved lookups keep enriching their own cards independently of the current popup.
+        if current?.savedID == nil, current != nil { activeTask?.cancel() }
+        current = session
+        isCorrecting = false
+        let input = session.draft
+        queryText = input.queryWord
+        guard !queryText.isEmpty else {
+            statusNote = "No word detected — type a word above or click Scan Screen."
+            result = nil
+            isLoading = false
+            isEnriching = false
+            isSaved = false
+            onLayoutChange?(false)
+            return
         }
 
-        self.isSaved = WordStore.shared.contains(word: trimmed)
+        let settings = SettingsStore.shared
+        result = DictionaryService.shared.instantOfflineLookup(
+            word: input.queryWord, contextSentence: input.contextSentence, sourceApp: input.sourceApp
+        )
+        if saveToCollection || settings.autoSaveLookups {
+            session.save(result, in: .shared)
+        }
+        isSaved = WordStore.shared.contains(word: queryText)
+        if saveToCollection {
+            statusNote = session.savedID == nil ? "Already in your collection." : "Brushed text saved to your collection."
+        } else {
+            statusNote = session.usedOCR ? "Captured via OCR" : nil
+        }
+        isLoading = result == nil
+        isEnriching = !isLoading && (settings.useOnlineDictionaryAPI || settings.useAIProvider)
         onLayoutChange?(true)
 
         activeTask = Task { @MainActor [weak self] in
-            await DictionaryService.shared.lookupProgressive(word: trimmed) { updated, stillLoadingMore in
-                guard let self, !Task.isCancelled else { return }
-                self.handleProgressiveUpdate(updated, stillLoadingMore: stillLoadingMore)
-            }
-        }
-    }
-
-    private func handleProgressiveUpdate(_ updated: LookupResult, stillLoadingMore: Bool) {
-        self.result = updated
-        self.isLoading = false
-        self.isEnriching = stillLoadingMore
-        self.isSaved = WordStore.shared.contains(word: updated.queryWord)
-        self.onLayoutChange?(true)
-
-        // If the user already clicked Save before AI finished, enrich the saved word with AI translation & context meaning
-        if let savedID = savedItemIDForCurrentLookup,
-           var existing = WordStore.shared.words.first(where: { $0.id == savedID }) {
-            if !updated.displayableTranslation.isEmpty { existing.translation = updated.displayableTranslation }
-            if !updated.displayableExplanation.isEmpty { existing.definition = updated.primaryDefinitionSummary }
-            if existing.phonetic.isEmpty && !updated.phonetic.isEmpty { existing.phonetic = updated.phonetic }
-            WordStore.shared.update(existing)
-        } else if !stillLoadingMore && (SettingsStore.shared.autoSaveLookups || saveWhenComplete) && !self.isSaved {
-            let saved = WordStore.shared.add(from: updated)
-            self.savedItemIDForCurrentLookup = saved.id
-            self.isSaved = true
-            if saveWhenComplete {
-                self.statusNote = "Brushed text saved to your collection."
+            await DictionaryService.shared.lookupProgressive(
+                word: input.queryWord, contextSentence: input.contextSentence, sourceApp: input.sourceApp
+            ) { updated, more in
+                guard !Task.isCancelled else { return }
+                session.apply(updated, in: .shared)
+                guard let self, self.current === session else { return }
+                self.result = updated
+                self.isLoading = false
+                self.isEnriching = more
+                self.isSaved = WordStore.shared.contains(word: updated.queryWord)
+                self.onLayoutChange?(true)
             }
         }
     }
 
     func saveCurrentWord() {
-        guard let result, !isSaved else { return }
-        let saved = WordStore.shared.add(from: result)
-        savedItemIDForCurrentLookup = saved.id
-        isSaved = true
+        guard let current, !isSaved else { return }
+        current.save(result, in: .shared)
+        isSaved = WordStore.shared.contains(word: current.draft.queryWord)
     }
 }
 
@@ -151,6 +130,31 @@ struct LookupPopupView: View {
     var onOpenSettings: () -> Void
     var onClose: () -> Void
 
+    private var correctionEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Recognized text").font(.headline)
+            TextField("Word or phrase", text: $viewModel.correctedText, axis: .vertical)
+                .lineLimit(1...4)
+                .textFieldStyle(.roundedBorder)
+            Text("Context sentence").font(.subheadline.weight(.medium))
+            TextEditor(text: $viewModel.correctedContext)
+                .font(.body)
+                .padding(4)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
+            Text(viewModel.correctionError ?? "Keeps the screenshot and updates the card saved from this lookup. Use the search bar for a new lookup.")
+                .font(.caption)
+                .foregroundColor(viewModel.correctionError == nil ? .secondary : .orange)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel") { viewModel.isCorrecting = false }
+                Button("Apply & Look Up") { viewModel.applyCorrection() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(TextCaptureService.lookupText(viewModel.correctedText).isEmpty)
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Top search bar
@@ -160,6 +164,7 @@ struct LookupPopupView: View {
                 TextField("Type a word and press Return…", text: $viewModel.queryText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14, weight: .medium))
+                    .disabled(viewModel.isCorrecting)
                     .onSubmit {
                         viewModel.lookupManualWord(viewModel.queryText)
                     }
@@ -186,18 +191,31 @@ struct LookupPopupView: View {
             .background(Color(nsColor: .controlBackgroundColor))
             .cornerRadius(8)
 
-            if let note = viewModel.statusNote {
-                Text(note)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+            if let note = viewModel.statusNote, !viewModel.isCorrecting {
+                HStack {
+                    Text(note).foregroundColor(.secondary)
+                    Spacer()
+                    if viewModel.canCorrect {
+                        Button("Correct OCR…") { viewModel.beginCorrection() }
+                            .buttonStyle(.link)
+                    }
+                }
+                .font(.caption)
             }
 
-            if viewModel.isLoading {
+            if viewModel.isCorrecting {
+                correctionEditor
+            } else if viewModel.isLoading {
                 VStack(spacing: 10) {
                     ProgressView()
                     Text("Looking up \"\(viewModel.queryText)\"…")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
+                    Button(viewModel.isSaved ? "Saved to Collection" : "Add to Collection") {
+                        viewModel.saveCurrentWord()
+                    }
+                    .disabled(viewModel.isSaved)
+                    .keyboardShortcut("s", modifiers: [.command])
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let result = viewModel.result {

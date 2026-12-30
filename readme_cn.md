@@ -109,6 +109,15 @@ cp -R build/Muninn.app /Applications/
 
 在 **Settings → About Muninn** 中可查看当前版本号、构建号和作者，也可以直接打开 GitHub 仓库。
 
+### OCR 识别与纠错
+
+- 在 **Settings → On-Device Text Recognition (OCR) → OCR Language** 中选择识别语言，不影响 AI 翻译设置。**Active OCR** 显示 Vision 当前模型实际支持的语言。精确识别（Accurate）失败后，正常重启即可尝试下一个兼容模型；勾选 **Retest Accurate OCR on next launch** 则会从版本 3 重新检测。
+- 光标查词先识别 160pt 高的区域，没命中、大字号或跨行断词时，再从同一帧扩到 640pt。快速识别在密集正文中跳过反色处理，在稀疏文字和字幕场景中保留反色补识别。
+- 在弹窗点击 **Correct OCR…** 可修改识别结果和上下文，点击 **Apply & Look Up** 重新查词。截图不变，本次查询已收藏的卡片会原位更新，不会新增一张。顶部搜索框仍用于另查新词。
+- 画笔模式按回车或弹窗按 `⌘S` 后，先保存原文，再后台生成截图、补充词典和翻译结果。连续查询不会取消已收藏卡片的补全；退出时会等已保存的图片处理完毕，不等待网络请求。
+
+本地测速和准确率评估方法见 [OCR 基准测试](Benchmarks/README.md)。
+
 ## AI 语境翻译配置（可选）
 
 Muninn 开箱即用，也支持在 **Settings → AI Translation & Context API** 中填入自己的 API Key，结合上下文给出精准释义与任意目标语言翻译。API Key 保存在 macOS 登录钥匙串中（安装新版本后，系统可能会询问一次是否允许 Muninn 读取，选择「始终允许」即可）：

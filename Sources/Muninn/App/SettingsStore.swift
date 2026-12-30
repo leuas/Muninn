@@ -16,6 +16,7 @@ final class SettingsStore: ObservableObject {
     private let defaults = UserDefaults.standard
     private let hotkeyKey = "lookupper.hotkey"
     private let brushHotkeyKey = "muninn.brushHotkey"
+    private let ocrLanguageKey = "muninn.ocrLanguage"
     /// Pre-Keychain versions stored the API key in plain text under this UserDefaults key.
     private let legacyAPIKeyDefaultsKey = "lookupper.aiAPIKey"
     private static let apiKeyKeychainAccount = "aiAPIKey"
@@ -41,6 +42,13 @@ final class SettingsStore: ObservableObject {
 
     @Published var captureMode: CaptureMode {
         didSet { defaults.set(captureMode.rawValue, forKey: "lookupper.captureMode") }
+    }
+
+    @Published var ocrLanguage: OCRLanguage {
+        didSet {
+            defaults.set(ocrLanguage.rawValue, forKey: ocrLanguageKey)
+            TextCaptureService.shared.setOCRLanguage(ocrLanguage)
+        }
     }
 
     @Published var autoSaveLookups: Bool {
@@ -153,6 +161,7 @@ final class SettingsStore: ObservableObject {
             self.captureMode = .auto
         }
 
+        self.ocrLanguage = OCRLanguage(storedValue: defaults.string(forKey: ocrLanguageKey))
         self.autoSaveLookups = defaults.object(forKey: "lookupper.autoSaveLookups") as? Bool ?? false
         self.captureScreenshotOnLookup = defaults.object(forKey: "lookupper.captureScreenshot") as? Bool ?? true
         self.defaultDeckName = defaults.string(forKey: "lookupper.deckName") ?? "Muninn"

@@ -58,7 +58,9 @@ struct ExportSheetView: View {
                 .padding(4)
             }
 
-            if let statusMessage = vm.statusMessage {
+            if store.hasPendingPictures {
+                Text("Finishing captured screenshots…").font(.caption)
+            } else if let statusMessage = vm.statusMessage {
                 Text(statusMessage)
                     .font(.caption)
                     .foregroundColor(vm.isError ? .red : .green)
@@ -74,7 +76,7 @@ struct ExportSheetView: View {
                         Label("Sync via AnkiConnect", systemImage: "arrow.triangle.2.circlepath")
                     }
                 }
-                .disabled(wordsToExport.isEmpty || vm.isSyncingAnkiConnect)
+                .disabled(wordsToExport.isEmpty || vm.isSyncingAnkiConnect || store.hasPendingPictures)
                 .help("Requires Anki Desktop running with AnkiConnect add-on (2055492159)")
 
                 Spacer()
@@ -85,7 +87,7 @@ struct ExportSheetView: View {
                     exportFile()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(wordsToExport.isEmpty)
+                .disabled(wordsToExport.isEmpty || store.hasPendingPictures)
             }
         }
         .padding(20)

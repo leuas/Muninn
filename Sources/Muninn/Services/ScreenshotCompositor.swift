@@ -66,7 +66,7 @@ enum ScreenshotCompositor {
 
     /// Crops every picture, marks its highlights, and lays them out at the resolution of the sharpest one (capped at
     /// `maxOutputEdge`).
-    static func render(_ parts: [Piece], layout: ScreenshotLayout) -> CGImage? {
+    static func render(_ parts: [Piece], layout: ScreenshotLayout, maxEdge: CGFloat = maxOutputEdge) -> CGImage? {
         let cropped = parts.compactMap { part in crop(part.image, to: part.cropRect).map { (part, $0) } }
         guard !cropped.isEmpty else { return nil }
         let pieces = cropped.map(\.1)
@@ -77,8 +77,8 @@ enum ScreenshotCompositor {
             : CGFloat(pieces.map(\.height).max() ?? 1)
         var (size, frames) = layoutFrames(aspects: aspects, layout: layout, commonLength: commonLength)
         let longestEdge = max(size.width, size.height)
-        if longestEdge > maxOutputEdge {
-            commonLength *= maxOutputEdge / longestEdge
+        if longestEdge > maxEdge {
+            commonLength *= maxEdge / longestEdge
             (size, frames) = layoutFrames(aspects: aspects, layout: layout, commonLength: commonLength)
         }
 
@@ -161,8 +161,4 @@ enum ScreenshotCompositor {
         return data as Data
     }
 
-    static func cgImage(fromPNG data: Data) -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
-    }
 }

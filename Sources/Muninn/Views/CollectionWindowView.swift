@@ -18,18 +18,13 @@ final class CollectionViewModel: ObservableObject {
     @Published var searchText: String = ""
     @Published var filter: WordFilter = .all
     /// The editor shows only when exactly one word is selected.
-    @Published var selectedWordIDs: Set<UUID> = [] {
-        didSet {
-            if selectedWordIDs.count == 1,
-               let id = selectedWordIDs.first,
-               let word = WordStore.shared.words.first(where: { $0.id == id }) {
-                editorDraft = word
-            } else {
-                editorDraft = nil
-            }
-        }
+    @Published var selectedWordIDs: Set<UUID> = []
+    /// Edits are saved on every keystroke. Always start from the latest card, including background
+    /// translation and screenshot updates that arrived after the user opened the editor.
+    var editorDraft: SavedWord? {
+        guard selectedWordIDs.count == 1, let id = selectedWordIDs.first else { return nil }
+        return WordStore.shared.words.first { $0.id == id }
     }
-    @Published var editorDraft: SavedWord?
     @Published var showExportSheet: Bool = false
     @Published var showAddManualSheet: Bool = false
     @Published var showScreenshotEditor: Bool = false
@@ -51,22 +46,19 @@ final class CollectionViewModel: ObservableObject {
 
     func applyScreenshotEdit(parts: [ScreenshotPart], layout: ScreenshotLayout, png: Data) {
         guard let wordID = screenshotEditorVM.wordID else { return }
-        if let updated = WordStore.shared.applyScreenshotEdit(for: wordID, parts: parts, layout: layout, renderedPNG: png) {
-            editorDraft = updated
+        if WordStore.shared.applyScreenshotEdit(for: wordID, parts: parts, layout: layout, renderedPNG: png) != nil {
             screenshotNotice = nil
         }
     }
 
     func applyNewScreenshotData(_ pngData: Data, for wordID: UUID) {
-        if let updated = WordStore.shared.replaceScreenshot(for: wordID, with: pngData) {
-            editorDraft = updated
+        if WordStore.shared.replaceScreenshot(for: wordID, with: pngData) != nil {
             screenshotNotice = nil
         }
     }
 
     func removeScreenshot(for wordID: UUID) {
-        if let updated = WordStore.shared.removeScreenshot(for: wordID) {
-            editorDraft = updated
+        if WordStore.shared.removeScreenshot(for: wordID) != nil {
             screenshotNotice = nil
         }
     }
@@ -365,6 +357,7 @@ struct CollectionWindowView: View {
 
 private struct WordEditorDetailView: View {
     @ObservedObject var vm: CollectionViewModel
+    @ObservedObject private var store = WordStore.shared
     var onDelete: () -> Void
 
     private func binding<T>(_ keyPath: WritableKeyPath<SavedWord, T>, default defaultValue: T) -> Binding<T> {
@@ -373,7 +366,6 @@ private struct WordEditorDetailView: View {
             set: { newVal in
                 guard var draft = vm.editorDraft else { return }
                 draft[keyPath: keyPath] = newVal
-                vm.editorDraft = draft
                 vm.saveDraft(draft)
             }
         )
@@ -381,7 +373,7 @@ private struct WordEditorDetailView: View {
 
     var body: some View {
         if let draft = vm.editorDraft {
-            let screenshot = WordStore.shared.screenshotImage(for: draft)
+            let screenshot = store.screenshotImage(for: draft)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {

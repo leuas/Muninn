@@ -109,6 +109,15 @@ Capture mode can be switched in **Settings**: **Auto (Selection → Cursor OCR)*
 
 Open **Settings → About Muninn** to check the installed version and build number, see the author, or visit the GitHub repository.
 
+### OCR and corrections
+
+- Choose **Settings → On-Device Text Recognition (OCR) → OCR Language** separately from the AI translation languages. Check **Active OCR** for the languages that Vision actually supports. If Accurate fails, restart normally to try the next compatible model. **Retest Accurate OCR on next launch** starts over with revision 3 instead.
+- Cursor OCR starts with a 160 pt band and widens to 640 pt on the same frame for misses, large text and broken lines. Fast OCR skips the inverted pass on dense pages but retains it for sparse text and subtitles.
+- Use **Correct OCR…** in the popup to change the recognized text and its context, then **Apply & Look Up**. This keeps the screenshot and, if this lookup just saved a card, updates that card instead of creating another. The search bar starts a separate query.
+- Return in brush mode and `⌘S` in the popup save the text without waiting for translation. Images are encoded in the background; dictionary and AI results update the corresponding card even if you start another lookup. Quitting waits for saved images, not network requests.
+
+For reproducible local speed and accuracy measurements see [the OCR benchmark](Benchmarks/README.md).
+
 ## AI Context Translation (Optional)
 
 Muninn works offline out of the box, or you can plug in your own API key in **Settings → AI Translation & Context API** for context-aware explanations and translations into any language. The key is stored in your macOS login keychain (after installing a new build, macOS may ask once to let Muninn read it — choose **Always Allow**):

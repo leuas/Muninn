@@ -47,6 +47,20 @@ final class OCRRecoveryTests: XCTestCase {
         XCTAssertEqual(merged.map(\.fullLine), [recovered.fullLine])
     }
 
+    func testIsolatedWhiteTextOnlyReplacesVisiblyDamagedFullyCoveredRows() {
+        let left = line("Tlieii iiiiiiiediatel", width: 170)
+        let right = line("gc¢3Q WllOy", x: 295, width: 110)
+        let clean = line("Then immediately goes belly up.", width: 320)
+        let partial = line("Then immediately goes", width: 230)
+        let another = line("A perfectly intact line.", y: 145)
+        let repaired = TextCaptureService.repairingOutlines([left, right, another], with: [clean])
+        XCTAssertEqual(repaired.map(\.fullLine), [another.fullLine, clean.fullLine])
+        XCTAssertEqual(TextCaptureService.repairingOutlines([left, right], with: [partial]).map(\.fullLine),
+                       [left.fullLine, right.fullLine])
+        XCTAssertEqual(TextCaptureService.repairingOutlines([clean], with: [line("Wrong line altogether")]).first?.fullLine,
+                       clean.fullLine)
+    }
+
     func testKeepsOriginalOnTiesShorterResultsAndDisagreements() {
         let original = line("Then immediately goes.")
         for recovered in [

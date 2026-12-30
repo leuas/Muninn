@@ -51,6 +51,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard WordStore.shared.hasPendingPictures else { return .terminateNow }
+        Task { @MainActor in
+            await WordStore.shared.finishSavingPictures()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         WordStore.shared.flushPendingSave()
     }
@@ -91,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // so the first lookup after restarting is just as fast as subsequent ones.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.ensureLookupPanel(expanded: true)
-            TextCaptureService.shared.warmUpOCR(wordLanguage: SettingsStore.shared.targetLanguage)
+            TextCaptureService.shared.warmUpOCR(language: SettingsStore.shared.ocrLanguage)
             DictionaryService.shared.warmUp()
         }
     }
@@ -469,41 +478,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
 
-            if !captured.screenOCRWords.isEmpty, let fullImage = captured.fullScreenImage {
-                self.presentOverlay(ScreenOCROverlayViewModel(
-                    mode: .scan,
-                    image: fullImage,
-                    screenFrame: captured.screenFrame,
-                    sourceApp: captured.sourceApp,
-                    words: captured.screenOCRWords
-                ))
-                return
-            }
-
-            self.popupViewModel.performLookup(captured: captured)
-            self.showLookupPanel(near: captured.cursorLocation, expanded: false)
+            self.presentScan(captured)
         }
     }
 
     private func triggerFullScreenOCR() {
+        activeCaptureTask?.cancel()
         hideLookupPanel()
         hideOCROverlay()
 
-        Task { @MainActor in
+        activeCaptureTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
             let captured = await TextCaptureService.shared.scanFullScreenNow()
-            if !captured.screenOCRWords.isEmpty, let fullImage = captured.fullScreenImage {
-                self.presentOverlay(ScreenOCROverlayViewModel(
-                    mode: .scan,
-                    image: fullImage,
-                    screenFrame: captured.screenFrame,
-                    sourceApp: captured.sourceApp,
-                    words: captured.screenOCRWords
-                ))
-            } else {
-                self.popupViewModel.performLookup(captured: captured)
-                self.showLookupPanel(near: captured.cursorLocation, expanded: false)
-            }
+            guard !Task.isCancelled else { return }
+            self.presentScan(captured)
+        }
+    }
+
+    private func presentScan(_ captured: CapturedContext) {
+        // Fast may know only English on this OS. An empty first pass must not suppress Accurate.
+        if let image = captured.fullScreenImage,
+           !captured.screenOCRWords.isEmpty || TextCaptureService.shared.isAccurateOCRAvailable {
+            presentOverlay(ScreenOCROverlayViewModel(
+                mode: .scan, image: image, screenFrame: captured.screenFrame,
+                sourceApp: captured.sourceApp, words: captured.screenOCRWords
+            ))
+        } else {
+            popupViewModel.performLookup(captured: captured)
+            showLookupPanel(near: captured.cursorLocation, expanded: false)
         }
     }
 
@@ -530,7 +533,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 vm: vm,
                 onClick: { [weak self, weak vm] point in
                     guard let self, let vm else { return }
-                    if vm.word(at: point) == nil {
+                    if vm.word(at: point) == nil && !vm.isReadingText {
                         self.hideOCROverlay()
                     } else {
                         self.commitOverlay(vm, clickAt: point)
@@ -566,6 +569,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor [weak self] in
             let picked = await vm.finalSelection(clickAt: clickPoint)
             guard let self, self.overlayViewModel === vm else { return } // cancelled meanwhile
+            if picked.isEmpty, clickPoint == nil {
+                vm.clearStrokes()
+                vm.isCommitting = false
+                return
+            }
             self.hideOCROverlay()
             guard let ctx = TextCaptureService.shared.captureSelectionFromOverlay(
                 selectedBoxes: picked,
@@ -692,6 +700,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func hideLookupPanel() {
         lookupPanel?.orderOut(nil)
+        popupViewModel.dismiss()
         if let monitor = outsideClickMonitor {
             NSEvent.removeMonitor(monitor)
             outsideClickMonitor = nil

@@ -175,6 +175,8 @@ struct SettingsView: View {
                 Toggle("Use Online EN→EN Dictionaries (Free Dictionary + Wiktionary)", isOn: $settings.useOnlineDictionaryAPI)
             }
 
+            OCRSettingsSection(language: $settings.ocrLanguage)
+
             Section("AI Translation & Context API (OpenAI / Gemini / DeepSeek / Ollama)") {
                 Toggle("Enable AI translation alongside the dictionary", isOn: $settings.useAIProvider)
 
@@ -348,5 +350,72 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundColor(.orange)
         }
+    }
+}
+
+private struct OCRSettingsSection: View {
+    @Binding var language: OCRLanguage
+    @ObservedObject private var status = OCRStatus.shared
+    @AppStorage(AccurateOCRRecord.retestKey) private var retestNextLaunch = false
+
+    var body: some View {
+        let model = status.model
+        Section("On-Device Text Recognition (OCR)") {
+            Picker("OCR Language", selection: $language) {
+                ForEach(OCRLanguage.allCases, id: \.self) { language in
+                    Text(language.title).tag(language)
+                }
+            }
+            Text("Vision also reads English when supported. This setting is independent of AI translation.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            LabeledContent("Model status") {
+                if model.isLoading {
+                    ProgressView().controlSize(.small)
+                    Text("Loading Accurate…")
+                } else if model.accurate == nil {
+                    Text("Fast fallback")
+                } else if !model.active.supports(model.language) {
+                    Text("Language fallback")
+                } else {
+                    Text("Accurate ready")
+                }
+            }
+            LabeledContent("Active OCR", value: description(of: model.active, language: model.language))
+            if model.accurate != nil {
+                LabeledContent("Fast preview", value: description(of: model.fast, language: model.language))
+            }
+            LabeledContent("Last recognition", value: status.lastRecognitionMilliseconds.map {
+                String(format: "%.0f ms", $0)
+            } ?? "—")
+
+            Group {
+                if case let .ready(profile) = model.phase, model.accurate == nil {
+                    Text("Accurate revision \(profile.revision) can’t read \(model.language.title). You can schedule a retest below.")
+                } else if case .unavailable = model.phase {
+                    Text("Accurate OCR is unavailable this launch. Muninn will try any remaining compatible revision on the next launch.")
+                }
+                if !model.active.supports(model.language) {
+                    Text("Vision doesn’t list \(model.language.title) for the active model. Using \(model.active.supports(.english) ? "English" : "the Vision default") instead.")
+                }
+            }
+            .font(.caption)
+            .foregroundColor(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Toggle("Retest Accurate OCR on next launch", isOn: $retestNextLaunch)
+                .disabled(model.isLoading)
+            Text("Restarts model checks from revision 3. Vision can safely test only one accurate revision per launch.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func description(of profile: OCRProfile, language: OCRLanguage) -> String {
+        let languages = profile.languages(for: language).joined(separator: " + ")
+        let mode = profile.level == .accurate ? "Accurate" : "Fast"
+        return "\(mode) · revision \(profile.revision) · \(languages.isEmpty ? "Vision default" : languages)"
     }
 }

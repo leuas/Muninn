@@ -11,7 +11,7 @@ final class BrushSession: ObservableObject {
         let phrase: String
         let contextSentence: String
         let sourceApp: String
-        let picture: CapturedScreenshotPart?
+        let picture: ScreenshotCompositor.Piece?
         let thumbnail: NSImage?
         let anchor: NSPoint
         let screenFrame: CGRect
@@ -28,13 +28,9 @@ final class BrushSession: ObservableObject {
     var isEmpty: Bool { clips.isEmpty }
 
     func add(_ captured: CapturedContext) {
-        let picture = captured.screenshotParts.first
+        let picture = captured.pictures.first
         let thumbnail = picture.flatMap { part -> NSImage? in
-            guard let original = ScreenshotCompositor.cgImage(fromPNG: part.originalPNG),
-                  let marked = ScreenshotCompositor.render(
-                      [ScreenshotCompositor.Piece(image: original, cropRect: part.cropRect, highlights: part.highlights)],
-                      layout: .stacked
-                  ) else { return nil }
+            guard let marked = ScreenshotCompositor.render([part], layout: .stacked, maxEdge: 240) else { return nil }
             return NSImage(cgImage: marked, size: NSSize(width: marked.width, height: marked.height))
         }
         clips.append(Clip(
@@ -63,19 +59,11 @@ final class BrushSession: ObservableObject {
         }
 
         let pictures = includeScreenshot ? clips.compactMap(\.picture) : []
-        let decoded = pictures.compactMap { part in
-            ScreenshotCompositor.cgImage(fromPNG: part.originalPNG).map {
-                ScreenshotCompositor.Piece(image: $0, cropRect: part.cropRect, highlights: part.highlights)
-            }
-        }
-        let cardImage = ScreenshotCompositor.renderPNG(decoded, layout: .stacked)
-
         return CapturedContext(
             word: phrase,
             contextSentence: contexts.joined(separator: " "),
             sourceApp: clips.first?.sourceApp ?? "",
-            screenshotPNGData: cardImage,
-            screenshotParts: cardImage == nil ? [] : pictures,
+            pictures: pictures,
             cursorLocation: last.anchor,
             usedOCR: true,
             screenOCRWords: [],

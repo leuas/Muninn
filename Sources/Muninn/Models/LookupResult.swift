@@ -8,14 +8,7 @@ struct WordMeaning: Identifiable, Equatable {
     let synonyms: [String]
 }
 
-/// One captured picture before it is saved: the wide original (unmarked), the region the card shows from it, and
-/// where the brushed words are.
-struct CapturedScreenshotPart: Equatable {
-    let originalPNG: Data
-    let cropRect: NormalizedCropRect
-    let highlights: [NormalizedCropRect]
-}
-
+/// Dictionary data only. A captured picture belongs to the individual lookup, never to this cacheable result.
 struct LookupResult: Equatable {
     let queryWord: String
     let lemma: String
@@ -27,10 +20,6 @@ struct LookupResult: Equatable {
     let sourceName: String
     let contextSentence: String
     let sourceApp: String
-    /// The finished card image (every part combined)
-    let screenshotPNGData: Data?
-    /// The pictures `screenshotPNGData` was made from, kept so the card can be re-cropped later
-    let screenshotParts: [CapturedScreenshotPart]
 
     init(
         queryWord: String,
@@ -42,9 +31,7 @@ struct LookupResult: Equatable {
         aiError: String = "",
         sourceName: String,
         contextSentence: String,
-        sourceApp: String,
-        screenshotPNGData: Data?,
-        screenshotParts: [CapturedScreenshotPart] = []
+        sourceApp: String
     ) {
         self.queryWord = queryWord
         self.lemma = lemma
@@ -56,8 +43,6 @@ struct LookupResult: Equatable {
         self.sourceName = sourceName
         self.contextSentence = contextSentence
         self.sourceApp = sourceApp
-        self.screenshotPNGData = screenshotPNGData
-        self.screenshotParts = screenshotParts
     }
 
     var primaryPartOfSpeech: String {
@@ -90,7 +75,7 @@ struct LookupResult: Equatable {
         return meanings.flatMap { $0.examples }.first ?? ""
     }
 
-    func toSavedWord(screenshotFilename: String?, parts: [ScreenshotPart]) -> SavedWord {
+    func toSavedWord() -> SavedWord {
         SavedWord(
             word: queryWord,
             lemma: lemma,
@@ -102,9 +87,6 @@ struct LookupResult: Equatable {
             notes: "",
             tags: defaultTags,
             sourceApp: sourceApp,
-            screenshotFilename: screenshotFilename,
-            screenshotParts: parts.isEmpty ? nil : parts,
-            screenshotLayout: parts.count > 1 ? .stacked : nil,
             createdAt: Date(),
             exportedToAnki: false
         )

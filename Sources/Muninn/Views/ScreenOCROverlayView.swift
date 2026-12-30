@@ -9,8 +9,8 @@ import SwiftUI
 ///   different places are combined, and releasing the modifiers adds what was brushed as a clip of the look-up
 ///   session (see `BrushSession`).
 ///
-/// Fast OCR fills in word boxes right away; an accurate pass then replaces them. Whatever is finally looked up
-/// is read from the accurate pass, because fast OCR misspells words and drops punctuation.
+/// Fast OCR fills in word boxes right away. Accurate OCR improves spelling and punctuation, but can
+/// miss parts of the screen that were already readable (and may already have been brushed).
 @MainActor
 final class ScreenOCROverlayViewModel: ObservableObject {
     enum Mode {
@@ -57,7 +57,8 @@ final class ScreenOCROverlayViewModel: ObservableObject {
         guard recognitionTask == nil else { return }
         let image = self.image
         let frame = screenFrame
-        let needsFastPass = words.isEmpty
+        // The screen picker already ran Fast, even when that pass returned no boxes.
+        let needsFastPass = mode == .brushShortcut && words.isEmpty
         isReadingText = true
 
         recognitionTask = Task { [weak self] in
@@ -74,7 +75,7 @@ final class ScreenOCROverlayViewModel: ObservableObject {
             let accurate = await TextCaptureService.shared.recognizeScreenWords(in: image, screenFrame: frame, accurate: true)
             guard let self, !Task.isCancelled else { return }
             self.isReadingText = false
-            if !accurate.isEmpty { self.replaceWords(accurate) }
+            self.applyAccurateWords(accurate)
         }
     }
 
@@ -82,15 +83,69 @@ final class ScreenOCROverlayViewModel: ObservableObject {
         recognitionTask?.cancel()
     }
 
-    /// Waits for the accurate OCR pass, then returns the picked words from it: the word at `clickPoint`, or
+    /// Waits for the accurate OCR pass, then returns the picked words: the word at `clickPoint`, or
     /// every brushed word when there is no click.
     func finalSelection(clickAt clickPoint: CGPoint?) async -> [RecognizedWordBox] {
         let clickedBeforeUpgrade = clickPoint.flatMap { word(at: $0) }
         await recognitionTask?.value
         if let clickPoint {
-            return (word(at: clickPoint) ?? clickedBeforeUpgrade).map { [$0] } ?? []
+            let hit = word(at: clickPoint) ?? clickedBeforeUpgrade.flatMap(replacement) ?? clickedBeforeUpgrade
+            return hit.map { [$0] } ?? []
+        }
+        if recognitionTask?.isCancelled == false, let gap = brushGap(),
+           let filled = await TextCaptureService.shared.recoverBrushGap(in: image, frame: screenFrame, gap: gap, words: words),
+           recognitionTask?.isCancelled == false {
+            replaySelection(on: filled)
         }
         return brushedWords
+    }
+
+    /// Normal spaces between words don't need another pass. A whole missed stroke or a longer
+    /// contiguous gap does, for example when only the end of an outlined subtitle disappeared.
+    func brushGap() -> CGRect? {
+        let covered = brushedWords.map(brushHitRect)
+        var missing = CGRect.null
+        for stroke in strokes {
+            var run = CGRect.null
+            var touched = false
+            for point in stroke {
+                if covered.contains(where: { $0.contains(point) }) {
+                    touched = true
+                    run = .null
+                } else {
+                    run = run.union(CGRect(origin: point, size: CGSize(width: 1, height: 1)))
+                    if max(run.width, run.height) >= Self.brushWidth { missing = missing.union(run) }
+                }
+            }
+            if !touched { missing = missing.union(run) }
+        }
+        guard !missing.isNull else { return nil }
+        return CGRect(x: screenFrame.minX + missing.minX, y: screenFrame.maxY - missing.maxY,
+                      width: missing.width, height: missing.height).insetBy(dx: -3, dy: -4)
+    }
+
+    func applyAccurateWords(_ accurate: [RecognizedWordBox]) {
+        guard !accurate.isEmpty else { return }
+        replaySelection(on: TextCaptureService.upgradingWords(words, with: accurate))
+    }
+
+    private func replaySelection(on upgraded: [RecognizedWordBox]) {
+        let picked = brushedWords
+        replaceWords(upgraded)
+
+        // Replaying the strokes picks up newly recognized words. Only fall back to the old center
+        // for a miss: if one word split into two, keep just the half the stroke actually touched.
+        let replayed = brushedWords
+        var ids = brushedWordIDs
+        for box in picked where !replayed.contains(where: { $0.screenRect.intersects(box.screenRect) }) {
+            if let match = replacement(for: box) { ids.insert(match.id) }
+        }
+        if ids != brushedWordIDs { brushedWordIDs = ids }
+    }
+
+    private func replacement(for box: RecognizedWordBox) -> RecognizedWordBox? {
+        let center = CGPoint(x: box.screenRect.midX, y: box.screenRect.midY)
+        return TextCaptureService.hitTest(center, in: words, maxDistance: 0)
     }
 
     private func replaceWords(_ newWords: [RecognizedWordBox]) {
@@ -111,9 +166,9 @@ final class ScreenOCROverlayViewModel: ObservableObject {
         )
     }
 
-    /// Word under a click, with a little slack around each box.
     func word(at point: CGPoint) -> RecognizedWordBox? {
-        words.first { localRect(for: $0).insetBy(dx: -5, dy: -5).contains(point) }
+        let screenPoint = CGPoint(x: screenFrame.minX + point.x, y: screenFrame.maxY - point.y)
+        return TextCaptureService.hitTest(screenPoint, in: words)
     }
 
     /// A brush sample picks a word when it lands on the word itself; the vertical slack is kept small so
@@ -330,10 +385,8 @@ struct ScreenOCROverlayView: View {
                         let moved = hypot(value.translation.width, value.translation.height)
                         if moved < 8 {
                             onClick(value.location)
-                        } else if !vm.brushedWordIDs.isEmpty {
-                            onCommitBrush()
                         } else {
-                            vm.clearStrokes()
+                            onCommitBrush()
                         }
                     }
             )

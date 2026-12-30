@@ -51,30 +51,11 @@ final class DictionaryService {
         cache.object(forKey: key as NSString)?.result
     }
 
-    private func setCached(_ key: String, value: LookupResult) {
-        let withoutScreenshots = LookupResult(
-            queryWord: value.queryWord,
-            lemma: value.lemma,
-            phonetic: value.phonetic,
-            meanings: value.meanings,
-            translation: value.translation,
-            aiExplanation: value.aiExplanation,
-            aiError: value.aiError,
-            sourceName: value.sourceName,
-            contextSentence: value.contextSentence,
-            sourceApp: value.sourceApp,
-            screenshotPNGData: nil
-        )
-        cache.setObject(CacheEntry(withoutScreenshots), forKey: key as NSString)
-    }
-
     /// Instant synchronous offline lookup (~2ms) so the popup displays a definition immediately.
     func instantOfflineLookup(
         word: String,
         contextSentence: String = "",
-        sourceApp: String = "",
-        screenshotPNGData: Data? = nil,
-        screenshotParts: [CapturedScreenshotPart] = []
+        sourceApp: String = ""
     ) -> LookupResult? {
         let cleaned = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
@@ -91,9 +72,7 @@ final class DictionaryService {
                 aiError: cached.aiError,
                 sourceName: cached.sourceName,
                 contextSentence: contextSentence.isEmpty ? cached.contextSentence : contextSentence,
-                sourceApp: sourceApp.isEmpty ? cached.sourceApp : sourceApp,
-                screenshotPNGData: screenshotPNGData ?? cached.screenshotPNGData,
-                screenshotParts: screenshotParts
+                sourceApp: sourceApp
             )
         }
 
@@ -123,9 +102,7 @@ final class DictionaryService {
             aiError: "",
             sourceName: "macOS Dictionary (Instant Offline)",
             contextSentence: contextSentence,
-            sourceApp: sourceApp,
-            screenshotPNGData: screenshotPNGData,
-            screenshotParts: screenshotParts
+            sourceApp: sourceApp
         )
     }
 
@@ -134,8 +111,6 @@ final class DictionaryService {
         word: String,
         contextSentence: String = "",
         sourceApp: String = "",
-        screenshotPNGData: Data? = nil,
-        screenshotParts: [CapturedScreenshotPart] = [],
         settings: SettingsStore = .shared,
         onUpdate: @escaping @MainActor (LookupResult, Bool) -> Void
     ) async {
@@ -155,9 +130,7 @@ final class DictionaryService {
                 aiError: "",
                 sourceName: cached.sourceName,
                 contextSentence: contextSentence.isEmpty ? cached.contextSentence : contextSentence,
-                sourceApp: sourceApp.isEmpty ? cached.sourceApp : sourceApp,
-                screenshotPNGData: screenshotPNGData ?? cached.screenshotPNGData,
-                screenshotParts: screenshotParts
+                sourceApp: sourceApp
             )
             await onUpdate(merged, false)
             return
@@ -190,9 +163,7 @@ final class DictionaryService {
                     aiError: "",
                     sourceName: currentSource,
                     contextSentence: contextSentence,
-                    sourceApp: sourceApp,
-                    screenshotPNGData: screenshotPNGData,
-                    screenshotParts: screenshotParts
+                    sourceApp: sourceApp
                 )
                 await onUpdate(offlineResult, shouldFetchAI)
             }
@@ -243,9 +214,7 @@ final class DictionaryService {
                 aiError: currentAIError,
                 sourceName: currentSource,
                 contextSentence: contextSentence,
-                sourceApp: sourceApp,
-                screenshotPNGData: screenshotPNGData,
-                screenshotParts: screenshotParts
+                sourceApp: sourceApp
             )
             await onUpdate(partial, shouldFetchAI)
         }
@@ -287,13 +256,11 @@ final class DictionaryService {
             aiError: currentAIError,
             sourceName: currentSource,
             contextSentence: contextSentence,
-            sourceApp: sourceApp,
-            screenshotPNGData: screenshotPNGData,
-            screenshotParts: screenshotParts
+            sourceApp: sourceApp
         )
 
-        if currentAIError.isEmpty {
-            setCached(cacheKey, value: finalResult)
+        if currentAIError.isEmpty && !Task.isCancelled {
+            cache.setObject(CacheEntry(finalResult), forKey: cacheKey as NSString)
         }
 
         await onUpdate(finalResult, false)
@@ -303,8 +270,6 @@ final class DictionaryService {
         word: String,
         contextSentence: String = "",
         sourceApp: String = "",
-        screenshotPNGData: Data? = nil,
-        screenshotParts: [CapturedScreenshotPart] = [],
         settings: SettingsStore = .shared
     ) async -> LookupResult {
         var latest: LookupResult?
@@ -312,8 +277,6 @@ final class DictionaryService {
             word: word,
             contextSentence: contextSentence,
             sourceApp: sourceApp,
-            screenshotPNGData: screenshotPNGData,
-            screenshotParts: screenshotParts,
             settings: settings
         ) { res, _ in
             latest = res
@@ -328,16 +291,14 @@ final class DictionaryService {
             aiError: "",
             sourceName: "macOS Dictionary",
             contextSentence: contextSentence,
-            sourceApp: sourceApp,
-            screenshotPNGData: screenshotPNGData,
-            screenshotParts: screenshotParts
+            sourceApp: sourceApp
         )
     }
 
     private func makeCacheKey(word: String, context: String) -> String {
-        let w = word.lowercased()
-        let c = context.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(80)
-        return "\(w)|\(c)"
+        // A manual OCR correction can change just capitalization or the end of a long context.
+        let c = context.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(word.utf8.count):\(word)\(c)"
     }
 
     private func lookupOfflineMeanings(word: String, lemma: String) -> [WordMeaning]? {

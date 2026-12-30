@@ -14,6 +14,8 @@ final class WordStore: ObservableObject {
     private let saveQueue = DispatchQueue(label: "com.muninn.wordstore.save", qos: .utility)
     private var pendingSave: DispatchWorkItem?
     private static let saveDelay: TimeInterval = 0.5
+    @Published private var pendingPictures: [UUID: Task<Void, Never>] = [:]
+    var hasPendingPictures: Bool { !pendingPictures.isEmpty }
 
     /// Decoded screenshots by filename. Changing a screenshot always writes a new filename, so entries never go stale.
     private let imageCache: NSCache<NSString, NSImage> = {
@@ -22,7 +24,7 @@ final class WordStore: ObservableObject {
         return cache
     }()
 
-    private init() {
+    private convenience init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let newDirectory = base.appendingPathComponent("Muninn", isDirectory: true)
         let legacyDirectory = base.appendingPathComponent("LookupperMac", isDirectory: true)
@@ -30,7 +32,11 @@ final class WordStore: ObservableObject {
            FileManager.default.fileExists(atPath: legacyDirectory.path) {
             try? FileManager.default.moveItem(at: legacyDirectory, to: newDirectory)
         }
-        self.appSupportDirectory = newDirectory
+        self.init(directory: newDirectory)
+    }
+
+    init(directory: URL) {
+        self.appSupportDirectory = directory
         self.screenshotsDirectory = appSupportDirectory.appendingPathComponent("screenshots", isDirectory: true)
         self.wordsFileURL = appSupportDirectory.appendingPathComponent("words.json")
 
@@ -43,19 +49,71 @@ final class WordStore: ObservableObject {
         return words.contains { $0.word.lowercased() == normalized }
     }
 
-    @discardableResult
-    func add(from lookup: LookupResult) -> SavedWord {
-        let parts = lookup.screenshotParts.compactMap { captured in
-            writeImage(captured.originalPNG, prefix: "orig").map {
-                ScreenshotPart(originalFilename: $0, cropRect: captured.cropRect, highlights: captured.highlights)
+    /// A confirmed word must not depend on the lifetime of the popup, the network, or image rendering.
+    @MainActor @discardableResult
+    func add(from lookup: LookupResult, pictures: [ScreenshotCompositor.Piece] = []) -> SavedWord {
+        let item = lookup.toSavedWord()
+        words.insert(item, at: 0)
+        save(immediately: true)
+        if !pictures.isEmpty {
+            let id = item.id
+            let directory = screenshotsDirectory
+            pendingPictures[id] = Task {
+                defer { pendingPictures[id] = nil }
+                guard !Task.isCancelled else { return }
+                let stored = await Task.detached(priority: .utility) {
+                    Self.storePictures(pictures, in: directory)
+                }.value
+                guard let stored else {
+                    NSLog("Muninn: could not save the captured image; the word was saved without it")
+                    return
+                }
+                guard !Task.isCancelled, let index = words.firstIndex(where: { $0.id == id }),
+                      words[index].screenshotFiles.isEmpty else {
+                    // Deleted or manually replaced while encoding. Never resurrect the original.
+                    removeFiles(Set(stored.parts.map(\.originalFilename) + [stored.shot]))
+                    return
+                }
+                var word = words[index]
+                word.screenshotFilename = stored.shot
+                word.screenshotParts = stored.parts.isEmpty ? nil : stored.parts
+                word.screenshotLayout = stored.parts.count > 1 ? .stacked : nil
+                words[index] = word
+                save(immediately: true)
             }
         }
-        let shot = lookup.screenshotPNGData.flatMap { writeImage($0, prefix: "shot") }
-
-        let item = lookup.toSavedWord(screenshotFilename: shot, parts: parts)
-        words.insert(item, at: 0)
-        save()
         return item
+    }
+
+    @MainActor
+    func finishSavingPictures() async {
+        while let task = pendingPictures.values.first { await task.value }
+    }
+
+    /// Encode each unmarked original once and render the final card directly from the in-memory crops.
+    private static func storePictures(_ pictures: [ScreenshotCompositor.Piece], in directory: URL)
+        -> (shot: String, parts: [ScreenshotPart])? {
+        if pictures.count == 1, let only = pictures.first, only.cropRect == .full, only.highlights.isEmpty {
+            // An Accessibility selection is already the finished card.
+            guard let data = ScreenshotCompositor.pngData(only.image),
+                  let shot = writeImage(data, prefix: "shot", in: directory) else { return nil }
+            return (shot, [])
+        }
+        guard let rendered = ScreenshotCompositor.renderPNG(pictures, layout: .stacked),
+              let shot = writeImage(rendered, prefix: "shot", in: directory) else { return nil }
+        var parts: [ScreenshotPart] = []
+        for piece in pictures {
+            guard let png = ScreenshotCompositor.pngData(piece.image),
+                  let filename = writeImage(png, prefix: "orig", in: directory) else {
+                // Keep the complete card, not a misleading partial set of editable frames.
+                for part in parts {
+                    try? FileManager.default.removeItem(at: directory.appendingPathComponent(part.originalFilename))
+                }
+                return (shot, [])
+            }
+            parts.append(ScreenshotPart(originalFilename: filename, cropRect: piece.cropRect, highlights: piece.highlights))
+        }
+        return (shot, parts)
     }
 
     func addManual(_ item: SavedWord) {
@@ -71,6 +129,7 @@ final class WordStore: ObservableObject {
 
     func delete(ids: Set<UUID>) {
         for word in words where ids.contains(word.id) {
+            pendingPictures[word.id]?.cancel()
             removeFiles(word.screenshotFiles)
         }
         words.removeAll { ids.contains($0.id) }
@@ -158,6 +217,7 @@ final class WordStore: ObservableObject {
 
     private func changeScreenshots(of wordID: UUID, _ change: (inout SavedWord) -> Void) -> SavedWord? {
         guard let index = words.firstIndex(where: { $0.id == wordID }) else { return nil }
+        pendingPictures[wordID]?.cancel()
         let filesBefore = words[index].screenshotFiles
         var word = words[index]
         change(&word)
@@ -171,8 +231,12 @@ final class WordStore: ObservableObject {
     }
 
     private func writeImage(_ pngData: Data, prefix: String) -> String? {
-        let filename = "\(prefix)_\(UUID().uuidString.prefix(8)).png"
-        let url = screenshotsDirectory.appendingPathComponent(filename)
+        Self.writeImage(pngData, prefix: prefix, in: screenshotsDirectory)
+    }
+
+    private static func writeImage(_ pngData: Data, prefix: String, in directory: URL) -> String? {
+        let filename = "\(prefix)_\(UUID().uuidString).png"
+        let url = directory.appendingPathComponent(filename)
         return (try? pngData.write(to: url, options: .atomic)) != nil ? filename : nil
     }
 
@@ -196,10 +260,15 @@ final class WordStore: ObservableObject {
     }
 
     /// Schedules a write of the current collection; bursts of edits produce a single write.
-    private func save() {
+    private func save(immediately: Bool = false) {
         pendingSave?.cancel()
         let snapshot = words
         let url = wordsFileURL
+        if immediately {
+            pendingSave = nil
+            saveQueue.async { Self.write(snapshot, to: url) }
+            return
+        }
         let work = DispatchWorkItem { Self.write(snapshot, to: url) }
         pendingSave = work
         saveQueue.asyncAfter(deadline: .now() + Self.saveDelay, execute: work)
@@ -207,7 +276,10 @@ final class WordStore: ObservableObject {
 
     /// Writes any scheduled save immediately. Call before the app quits.
     func flushPendingSave() {
-        guard let work = pendingSave else { return }
+        guard let work = pendingSave else {
+            saveQueue.sync {} // Drain any non-debounced inserts and screenshot updates.
+            return
+        }
         work.cancel()
         pendingSave = nil
         let snapshot = words
